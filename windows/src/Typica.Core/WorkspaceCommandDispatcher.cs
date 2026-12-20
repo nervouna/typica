@@ -185,6 +185,22 @@ public sealed class WorkspaceCommandDispatcher
                 _layout.CloseCommandPalette();
                 return true;
 
+            case "emacs.split_window_below":
+                _layout.CloseCommandPalette();
+                return SplitWindowBelow();
+
+            case "emacs.split_window_right":
+                _layout.CloseCommandPalette();
+                return SplitWindowRight();
+
+            case "emacs.delete_other_windows":
+                _layout.CloseCommandPalette();
+                return DeleteOtherWindows();
+
+            case "emacs.other_window":
+                _layout.CloseCommandPalette();
+                return OtherWindow();
+
             case "graph.open":
                 _layout.CloseCommandPalette();
                 _layout.OpenGraphDialog();
@@ -370,8 +386,11 @@ public sealed class WorkspaceCommandDispatcher
         {
             return true;
         }
-        if (_store.ActiveConflict is not null)
+        if (_store.ActiveConflict is { } conflict)
         {
+            _store.SetLastError(string.IsNullOrWhiteSpace(conflict.Message)
+                ? "Resolve the active conflict before continuing."
+                : conflict.Message);
             return false;
         }
         if (!_store.HasUnsavedChanges)
@@ -501,6 +520,84 @@ public sealed class WorkspaceCommandDispatcher
         }
 
         return _layout.CloseTab(targetId, ApplyValidatedStoreSelection);
+    }
+
+    public bool SplitWindowBelow()
+    {
+        if (_isAppLocked?.Invoke() == true || _store.IsAppLocked || _store.IsVaultLockedScreenActive)
+        {
+            return false;
+        }
+        if (!CommitPendingDraftIfNeeded())
+        {
+            return false;
+        }
+        return _layout.SplitWindowBelow();
+    }
+
+    public bool SplitWindowRight()
+    {
+        if (_isAppLocked?.Invoke() == true || _store.IsAppLocked || _store.IsVaultLockedScreenActive)
+        {
+            return false;
+        }
+        if (!CommitPendingDraftIfNeeded())
+        {
+            return false;
+        }
+        return _layout.SplitWindowRight();
+    }
+
+    public bool DeleteOtherWindows()
+    {
+        if (_isAppLocked?.Invoke() == true || _store.IsAppLocked || _store.IsVaultLockedScreenActive)
+        {
+            return false;
+        }
+        if (!CommitPendingDraftIfNeeded())
+        {
+            return false;
+        }
+        return _layout.DeleteOtherWindows(ApplyValidatedStoreSelection);
+    }
+
+    public bool OtherWindow()
+    {
+        if (_isAppLocked?.Invoke() == true || _store.IsAppLocked || _store.IsVaultLockedScreenActive)
+        {
+            return false;
+        }
+        if (!CommitPendingDraftIfNeeded())
+        {
+            return false;
+        }
+        return _layout.OtherWindow(ApplyValidatedStoreSelection);
+    }
+
+    public bool FocusSplitPane(int index)
+    {
+        if (_isAppLocked?.Invoke() == true || _store.IsAppLocked || _store.IsVaultLockedScreenActive)
+        {
+            return false;
+        }
+        if (_layout.ActiveSplitPaneIndex != index && !CommitPendingDraftIfNeeded())
+        {
+            return false;
+        }
+        return _layout.FocusSplitPane(index, ApplyValidatedStoreSelection);
+    }
+
+    public bool CloseSplitPane(int index)
+    {
+        if (_isAppLocked?.Invoke() == true || _store.IsAppLocked || _store.IsVaultLockedScreenActive)
+        {
+            return false;
+        }
+        if (!CommitPendingDraftIfNeeded())
+        {
+            return false;
+        }
+        return _layout.CloseSplitPane(index, ApplyValidatedStoreSelection);
     }
 
     private bool NavigateHistory(bool forward)

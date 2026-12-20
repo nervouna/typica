@@ -40,6 +40,11 @@ public interface ITypicaItemViewerControl
     {
     }
 
+    void RestoreSelection(int start, int length)
+    {
+        RevealSelection(start, length);
+    }
+
     bool FocusEditor()
     {
         return false;
@@ -445,6 +450,11 @@ public sealed class ViewerHostControl : UserControl
     public void RevealSelection(int start, int length)
     {
         _activeViewer?.RevealSelection(start, length);
+    }
+
+    public void RestoreSelection(int start, int length)
+    {
+        _activeViewer?.RestoreSelection(start, length);
     }
 
     public bool FocusEditor()
