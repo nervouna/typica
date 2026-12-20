@@ -11,7 +11,9 @@ import io.damao.typica.state.CompactRoute
 import io.damao.typica.state.TypicaWorkspaceState
 import io.damao.typica.state.WindowGeometry
 import io.damao.typica.state.WorkspacePaneFocus
+import io.damao.typica.ui.InspectorPresentationMode
 import io.damao.typica.ui.editor.KeymapInvocationDispatcher
+import io.damao.typica.ui.resolveInspectorPresentation
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -126,6 +128,47 @@ class FormattingIndentAndNavigationTest {
         assertEquals(linkWithArgs.state.text.length, linkWithArgs.state.cursor)
         assertEquals(linkWithArgs.state.text.length, linkWithArgs.state.selectionEnd)
 
+        val linkUrlOnlyCollapsed = invokeBufferCommand(
+            commandId = "editor.insert_link",
+            text = "See ",
+            selectionStart = 4,
+            selectionEnd = 4,
+            argsJson = "{\"url\":\"https://typica.dev\"}",
+        )
+        assertEquals("See [](https://typica.dev)", linkUrlOnlyCollapsed.state.text)
+        assertEquals(5, linkUrlOnlyCollapsed.state.cursor)
+        assertEquals(5, linkUrlOnlyCollapsed.state.selectionEnd)
+        assertEquals(
+            linkUrlOnlyCollapsed.state.text,
+            EditorPendingEditApplier.applyPatchesToText("See ", linkUrlOnlyCollapsed.patches),
+        )
+
+        val linkUrlOnlyWrapSel = invokeBufferCommand(
+            commandId = "editor.insert_link",
+            text = "Read Typica docs",
+            selectionStart = 5,
+            selectionEnd = 11,
+            argsJson = "{\"url\":\"https://typica.dev\"}",
+        )
+        assertEquals("Read [Typica](https://typica.dev) docs", linkUrlOnlyWrapSel.state.text)
+        assertEquals(6, linkUrlOnlyWrapSel.state.cursor)
+        assertEquals(12, linkUrlOnlyWrapSel.state.selectionEnd)
+        assertEquals(
+            linkUrlOnlyWrapSel.state.text,
+            EditorPendingEditApplier.applyPatchesToText("Read Typica docs", linkUrlOnlyWrapSel.patches),
+        )
+
+        val linkBlankTextWithUrl = invokeBufferCommand(
+            commandId = "editor.insert_link",
+            text = "Visit ",
+            selectionStart = 6,
+            selectionEnd = 6,
+            argsJson = "{\"text\":\"   \",\"url\":\"https://typica.dev\"}",
+        )
+        assertEquals("Visit [](https://typica.dev)", linkBlankTextWithUrl.state.text)
+        assertEquals(7, linkBlankTextWithUrl.state.cursor)
+        assertEquals(7, linkBlankTextWithUrl.state.selectionEnd)
+
         val bridge = AndroidKeymapBridge(FfiKeymapMode.DEFAULT)
         try {
             val cmdBold = bridge.processKey(HardwareKeyInput("b", meta = true), hasActiveComposition = false)
@@ -180,6 +223,38 @@ class FormattingIndentAndNavigationTest {
 
                 state.dispatchCommand("editor.insert_link")
                 assertEquals("hello `[world](url)`", state.uiState.value.editorDraft.content)
+
+                state.updateEditorSelection(0, 5)
+                assertTrue(
+                    state.applyEditorFormattingCommand(
+                        "editor.insert_link",
+                        "{\"url\":\"https://typica.dev\"}",
+                    ),
+                )
+                assertEquals("[hello](https://typica.dev) `[world](url)`", state.uiState.value.editorDraft.content)
+                assertEquals(1, state.uiState.value.editorDraft.selectionStart)
+                assertEquals(6, state.uiState.value.editorDraft.selectionEnd)
+
+                val endPos = state.uiState.value.editorDraft.content.length
+                state.updateEditorSelection(endPos, endPos)
+                assertTrue(
+                    state.applyEditorFormattingCommand(
+                        "editor.insert_link",
+                        "{\"url\":\"https://docs.typica.dev\"}",
+                    ),
+                )
+                assertEquals(
+                    "[hello](https://typica.dev) `[world](url)`[](https://docs.typica.dev)",
+                    state.uiState.value.editorDraft.content,
+                )
+                assertEquals(
+                    "[hello](https://typica.dev) `[world](url)`[".length,
+                    state.uiState.value.editorDraft.selectionStart,
+                )
+                assertEquals(
+                    state.uiState.value.editorDraft.selectionStart,
+                    state.uiState.value.editorDraft.selectionEnd,
+                )
                 assertEquals(
                     state.uiState.value.editorDraft.content,
                     EditorPendingEditApplier.applyPendingEditsToText(
@@ -385,11 +460,100 @@ class FormattingIndentAndNavigationTest {
                 assertEquals(CompactRoute.EDITOR, state.uiState.value.compactRoute)
                 assertTrue(state.uiState.value.editorDraft.isFocused)
 
+                val compactFocusToken = state.uiState.value.focusRequestToken
+                state.openCommandPalette()
+                state.dispatchCommand("nav.focus_inspector")
+                assertEquals(WorkspacePaneFocus.INSPECTOR, state.uiState.value.focusedPane)
+                assertTrue(state.uiState.value.isInspectorVisible)
+                assertFalse(state.uiState.value.isCommandPaletteVisible)
+                assertFalse(state.uiState.value.editorDraft.isFocused)
+                assertEquals(CompactRoute.EDITOR, state.uiState.value.compactRoute)
+                assertTrue(state.uiState.value.focusRequestToken > compactFocusToken)
+                assertEquals(
+                    InspectorPresentationMode.MODAL_SHEET,
+                    resolveInspectorPresentation(state.uiState.value),
+                )
+
+                state.closeInspector()
+                assertFalse(state.uiState.value.isInspectorVisible)
+                assertEquals(WorkspacePaneFocus.EDITOR, state.uiState.value.focusedPane)
+                assertEquals(
+                    InspectorPresentationMode.NONE,
+                    resolveInspectorPresentation(state.uiState.value),
+                )
+
+                state.dispatchCommand("nav.focus_inspector")
+                assertTrue(state.uiState.value.isInspectorVisible)
+                assertEquals(
+                    InspectorPresentationMode.MODAL_SHEET,
+                    resolveInspectorPresentation(state.uiState.value),
+                )
+
+                state.dispatchCommand("nav.focus_editor")
+                assertFalse(state.uiState.value.isInspectorVisible)
+                assertEquals(WorkspacePaneFocus.EDITOR, state.uiState.value.focusedPane)
+                assertEquals(
+                    InspectorPresentationMode.NONE,
+                    resolveInspectorPresentation(state.uiState.value),
+                )
+
+                state.updateWindowGeometry(WindowGeometry(widthDp = 760, heightDp = 900))
+                assertEquals(AdaptiveLayoutMode.MEDIUM, state.uiState.value.layoutMode)
+                val mediumFocusToken = state.uiState.value.focusRequestToken
+                state.dispatchCommand("nav.focus_inspector")
+                assertEquals(WorkspacePaneFocus.INSPECTOR, state.uiState.value.focusedPane)
+                assertTrue(state.uiState.value.isInspectorVisible)
+                assertFalse(state.uiState.value.editorDraft.isFocused)
+                assertTrue(state.uiState.value.focusRequestToken > mediumFocusToken)
+                assertEquals(
+                    InspectorPresentationMode.MODAL_SHEET,
+                    resolveInspectorPresentation(state.uiState.value),
+                )
+
+                state.updateWindowGeometry(WindowGeometry(widthDp = 1200, heightDp = 900))
+                assertEquals(AdaptiveLayoutMode.EXPANDED, state.uiState.value.layoutMode)
+                assertEquals(
+                    InspectorPresentationMode.DOCKED,
+                    resolveInspectorPresentation(state.uiState.value),
+                )
+
+                state.updateWindowGeometry(WindowGeometry(widthDp = 760, heightDp = 900))
+                assertEquals(
+                    InspectorPresentationMode.MODAL_SHEET,
+                    resolveInspectorPresentation(state.uiState.value),
+                )
+
+                state.dispatchCommand("nav.search")
+                assertFalse(state.uiState.value.isInspectorVisible)
+                assertTrue(state.uiState.value.isSearchFocused)
+                assertEquals(
+                    InspectorPresentationMode.NONE,
+                    resolveInspectorPresentation(state.uiState.value),
+                )
+
+                state.updateWindowGeometry(WindowGeometry(widthDp = 412, heightDp = 915))
                 state.dispatchCommand("app.lock_vault")
                 state.dispatchCommand("nav.focus_editor")
                 assertEquals(WorkspacePaneFocus.EDITOR, state.uiState.value.focusedPane)
                 assertTrue(state.uiState.value.editorDraft.isLocked)
                 assertFalse(state.uiState.value.editorDraft.isFocused)
+
+                state.setLocalPin("1234")
+                state.dispatchCommand("nav.focus_inspector")
+                assertEquals(
+                    InspectorPresentationMode.MODAL_SHEET,
+                    resolveInspectorPresentation(state.uiState.value),
+                )
+                state.lockApp()
+                assertEquals(
+                    InspectorPresentationMode.NONE,
+                    resolveInspectorPresentation(state.uiState.value),
+                )
+                assertTrue(state.unlockAppWithPin("1234"))
+                assertEquals(
+                    InspectorPresentationMode.NONE,
+                    resolveInspectorPresentation(state.uiState.value),
+                )
             }
         }
     }

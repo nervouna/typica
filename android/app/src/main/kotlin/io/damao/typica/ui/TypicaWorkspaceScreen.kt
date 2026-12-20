@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -39,12 +40,14 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -90,6 +93,7 @@ import io.damao.typica.state.PendingExportRequest
 import io.damao.typica.state.PendingRemoteKeymapOverrides
 import io.damao.typica.state.TypicaWorkspaceState
 import io.damao.typica.state.WorkspacePaneFocus
+import io.damao.typica.state.WorkspaceUiState
 import io.damao.typica.ui.auth.DeviceLockGateScreen
 import io.damao.typica.ui.auth.TypicaAuthDialog
 import io.damao.typica.ui.settings.ThemeStudioDialog
@@ -790,36 +794,51 @@ fun TypicaWorkspaceScreen(
                                         .focusable(),
                                 )
                             }
-                            if (state.isInspectorVisible) {
+                            if (resolveInspectorPresentation(state) == InspectorPresentationMode.DOCKED) {
                                 VerticalDivider(color = colors.border)
-                                InspectorPane(
+                                WorkspaceInspectorPane(
                                     state = state,
-                                    onSelectLinkedItem = workspaceState::selectItem,
-                                    onRefreshAiStatus = {
-                                        workspaceState.refreshAiGlobalPolicy()
-                                        workspaceState.refreshAiIndexStatus()
-                                    },
-                                    onTriggerAiReindex = workspaceState::triggerAiReindex,
-                                    onToggleGlobalAi = { enabled ->
-                                        workspaceState.setAiGlobalEnabled(enabled)
-                                    },
-                                    onOpenConfigSheet = workspaceState::openConfigSheet,
-                                    onRestoreRevision = { revision -> workspaceState.restoreRevision(revision) },
-                                    onRefreshRevisions = workspaceState::refreshRevisions,
-                                    onOpenVaultUnlock = { workspaceState.openAuthSheet(AuthSectionTab.VAULT) },
-                                    modifier = Modifier
-                                        .width(260.dp)
-                                        .focusRequester(inspectorFocusRequester)
-                                        .focusable(),
-                                    onMoveToFolder = workspaceState::moveSelectedItemToFolder,
-                                    onAddTag = workspaceState::addTagToSelectedItem,
-                                    onRemoveTag = workspaceState::removeTagFromSelectedItem,
+                                    workspaceState = workspaceState,
+                                    inspectorFocusRequester = inspectorFocusRequester,
+                                    modifier = Modifier.width(260.dp),
                                 )
                             }
                         }
                     }
                 }
                 }
+            }
+        }
+
+        if (resolveInspectorPresentation(state) == InspectorPresentationMode.MODAL_SHEET) {
+            val inspectorSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            ModalBottomSheet(
+                onDismissRequest = workspaceState::closeInspector,
+                sheetState = inspectorSheetState,
+                containerColor = colors.bgSecondary,
+            ) {
+                LaunchedEffect(
+                    state.focusedPane,
+                    state.focusRequestToken,
+                    state.isCommandPaletteVisible,
+                ) {
+                    if (!state.isAppLocked &&
+                        !state.isCommandPaletteVisible &&
+                        state.focusRequestToken > 0L &&
+                        state.focusedPane == WorkspacePaneFocus.INSPECTOR
+                    ) {
+                        runCatching { inspectorFocusRequester.requestFocus() }
+                    }
+                }
+                WorkspaceInspectorPane(
+                    state = state,
+                    workspaceState = workspaceState,
+                    inspectorFocusRequester = inspectorFocusRequester,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .fillMaxHeight(0.85f),
+                    onClose = workspaceState::closeInspector,
+                )
             }
         }
 
@@ -918,6 +937,56 @@ fun TypicaWorkspaceScreen(
             )
         }
     }
+}
+
+enum class InspectorPresentationMode {
+    NONE,
+    DOCKED,
+    MODAL_SHEET,
+}
+
+internal fun resolveInspectorPresentation(state: WorkspaceUiState): InspectorPresentationMode {
+    if (state.isAppLocked || !state.isInspectorVisible) {
+        return InspectorPresentationMode.NONE
+    }
+    return if (state.layoutMode == AdaptiveLayoutMode.EXPANDED) {
+        InspectorPresentationMode.DOCKED
+    } else {
+        InspectorPresentationMode.MODAL_SHEET
+    }
+}
+
+@Composable
+private fun WorkspaceInspectorPane(
+    state: WorkspaceUiState,
+    workspaceState: TypicaWorkspaceState,
+    inspectorFocusRequester: FocusRequester,
+    modifier: Modifier = Modifier,
+    onClose: (() -> Unit)? = null,
+) {
+    InspectorPane(
+        state = state,
+        onSelectLinkedItem = workspaceState::selectItem,
+        onRefreshAiStatus = {
+            workspaceState.refreshAiGlobalPolicy()
+            workspaceState.refreshAiIndexStatus()
+        },
+        onTriggerAiReindex = workspaceState::triggerAiReindex,
+        onToggleGlobalAi = { enabled ->
+            workspaceState.setAiGlobalEnabled(enabled)
+        },
+        onOpenConfigSheet = workspaceState::openConfigSheet,
+        onRestoreRevision = { revision -> workspaceState.restoreRevision(revision) },
+        onRefreshRevisions = workspaceState::refreshRevisions,
+        onOpenVaultUnlock = { workspaceState.openAuthSheet(AuthSectionTab.VAULT) },
+        modifier = modifier
+            .focusRequester(inspectorFocusRequester)
+            .focusable(),
+        onMoveToFolder = workspaceState::moveSelectedItemToFolder,
+        onAddTag = workspaceState::addTagToSelectedItem,
+        onRemoveTag = workspaceState::removeTagFromSelectedItem,
+        onClose = onClose,
+    )
 }
 
 private data class ExportDocumentRequest(
