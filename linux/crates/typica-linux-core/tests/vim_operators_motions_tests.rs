@@ -642,3 +642,41 @@ fn vim_leaving_forward_visual_selection_restores_visual_head() {
     assert_eq!(hvl.cursor, 5);
     assert_eq!(hvl.selection_len, 0);
 }
+
+#[test]
+fn vim_visual_text_object_resolves_from_visual_head() {
+    let mut hv = VimHarness::new("foo bar", 0);
+    hv.press_str("vwiw");
+    assert_eq!(hv.cursor, 4);
+    assert_eq!(hv.selection_len, 3);
+    hv.press_str("d");
+    assert_eq!(hv.text, "foo ");
+
+    let mut hvl = VimHarness::new("foo\nbar baz", 0);
+    hvl.press_str("Vjiw");
+    assert_eq!(hvl.cursor, 4);
+    assert_eq!(hvl.selection_len, 3);
+}
+
+#[test]
+fn vim_quote_text_object_ignores_escaped_quotes() {
+    let mut hd = VimHarness::new(r#""say \"hello\" world""#, 7);
+    hd.press_str("di\"");
+    assert_eq!(hd.text, r#""""#);
+
+    let mut heven = VimHarness::new(r#""path\\" after"#, 1);
+    heven.press_str("di\"");
+    assert_eq!(heven.text, r#""" after"#);
+
+    let mut hpre = VimHarness::new(r#"foo \" bar "baz""#, 13);
+    hpre.press_str("di\"");
+    assert_eq!(hpre.text, r#"foo \" bar """#);
+
+    let mut hsq = VimHarness::new(r"'it\'s ok'", 1);
+    hsq.press_str("di'");
+    assert_eq!(hsq.text, "''");
+
+    let mut hbt = VimHarness::new(r"`a\`b`", 1);
+    hbt.press_str("di`");
+    assert_eq!(hbt.text, "``");
+}
