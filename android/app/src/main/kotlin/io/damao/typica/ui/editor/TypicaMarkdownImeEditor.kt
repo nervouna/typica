@@ -266,6 +266,13 @@ internal class KeymapInvocationSession(
         pendingInsertSession = null
     }
 
+    fun applyKeyboardQuit(state: TextBufferState): KeymapInvocationDispatcher.ApplyOutcome {
+        isEmacsMarkActive = false
+        clearVisualSelection()
+        val selStart = minOf(state.cursor, state.selectionEnd).coerceIn(0, state.text.length)
+        return KeymapInvocationDispatcher.ApplyOutcome(state.collapseTo(selStart), handled = true)
+    }
+
     fun recordExternalEdit(before: TextBufferState, after: TextBufferState) {
         if (before.text == after.text) {
             return
@@ -413,93 +420,93 @@ internal class KeymapInvocationSession(
             )
         }
 
-        if (cmdId == "vim.undo" || cmdId == "editor.undo" || cmdId == "emacs.undo") {
-            return performUndoSteps(state, count)
-        }
-
-        if (cmdId == "vim.redo" || cmdId == "editor.redo") {
-            return performRedoSteps(state, count)
-        }
-
-        if (cmdId == "vim.ex_command") {
-            return handleExCommand(state, invocation, onExecuteCommand)
-        }
-
-        if (cmdId == "vim.enter_command") {
-            return KeymapInvocationDispatcher.ApplyOutcome(state, handled = true)
-        }
-
-        if (cmdId == "vim.enter_normal" || cmdId == "editor.cancel") {
-            val next = if (previousVimMode == FfiVimMode.INSERT) {
-                finishInsertRecording(state)
-                if (retreatOnLeaveInsert) {
-                    retreatCursorAfterLeavingInsert(state)
+        val outcome = when {
+            cmdId == "vim.undo" || cmdId == "editor.undo" || cmdId == "emacs.undo" ->
+                performUndoSteps(state, count)
+            cmdId == "vim.redo" || cmdId == "editor.redo" ->
+                performRedoSteps(state, count)
+            cmdId == "vim.ex_command" ->
+                handleExCommand(state, invocation, onExecuteCommand)
+            cmdId == "vim.enter_command" ->
+                KeymapInvocationDispatcher.ApplyOutcome(state, handled = true)
+            cmdId == "vim.enter_normal" || cmdId == "editor.cancel" -> {
+                val next = if (previousVimMode == FfiVimMode.INSERT) {
+                    finishInsertRecording(state)
+                    if (retreatOnLeaveInsert) {
+                        retreatCursorAfterLeavingInsert(state)
+                    } else {
+                        state.collapseTo(minOf(state.cursor, state.selectionEnd))
+                    }
                 } else {
                     state.collapseTo(minOf(state.cursor, state.selectionEnd))
                 }
-            } else {
-                state.collapseTo(minOf(state.cursor, state.selectionEnd))
+                clearVisualSelection()
+                KeymapInvocationDispatcher.ApplyOutcome(next, handled = true)
             }
-            clearVisualSelection()
-            return KeymapInvocationDispatcher.ApplyOutcome(next, handled = true)
+            cmdId == "vim.enter_visual" ->
+                enterVisualMode(state, invocation, count, previousVimMode)
+            cmdId == "vim.enter_visual_line" ->
+                enterVisualLineMode(state, previousVimMode)
+            else -> {
+                val resolvedOperator = resolveOperator(invocation)
+                if (resolvedOperator != null) {
+                    val opOutcome = applyOperator(
+                        state = state,
+                        op = resolvedOperator,
+                        invocation = invocation,
+                        count = count,
+                        previousVimMode = previousVimMode,
+                        keymapMode = keymapMode,
+                        visualRepeatOverride = visualRepeatOverride,
+                    )
+                    clearVisualSelection()
+                    opOutcome
+                } else if (cmdId in simpleEditAndModeCommands) {
+                    applySimpleCommand(state, invocation, count, keymapMode, onExecuteCommand)
+                } else {
+                    val motion = resolveMotion(invocation)
+                    if (motion != null) {
+                        applyMotionOutcome(state, motion, count, vimMode)
+                    } else {
+                        KeymapInvocationDispatcher.ApplyOutcome(state, handled = false)
+                    }
+                }
+            }
         }
+        adjustEmacsMarksForOutcome(state.text, outcome)
+        return outcome
+    }
 
-        if (cmdId == "vim.enter_visual") {
-            return enterVisualMode(state, invocation, count, previousVimMode)
+    private fun applyMotionOutcome(
+        state: TextBufferState,
+        motion: FfiVimMotion,
+        count: Int,
+        vimMode: FfiVimMode,
+    ): KeymapInvocationDispatcher.ApplyOutcome {
+        val isVisual = vimMode == FfiVimMode.VISUAL || vimMode == FfiVimMode.VISUAL_LINE
+        val baseLoc = if (isVisual && visualAnchor != null) {
+            (visualHead ?: state.cursor).coerceIn(0, state.text.length)
+        } else {
+            minOf(state.cursor, state.selectionEnd).coerceIn(0, state.text.length)
         }
-
-        if (cmdId == "vim.enter_visual_line") {
-            return enterVisualLineMode(state, previousVimMode)
-        }
-
-        val resolvedOperator = resolveOperator(invocation)
-        if (resolvedOperator != null) {
-            val opOutcome = applyOperator(
-                state = state,
-                op = resolvedOperator,
-                invocation = invocation,
-                count = count,
-                previousVimMode = previousVimMode,
-                keymapMode = keymapMode,
-                visualRepeatOverride = visualRepeatOverride,
+        val nextLoc = moveByMotion(state.text, baseLoc, motion, count) ?: baseLoc
+        return if (vimMode == FfiVimMode.VISUAL && visualAnchor != null) {
+            visualHead = nextLoc
+            val (selStart, selEnd) = inclusiveVisualRange(visualAnchor!!, nextLoc, state.text)
+            KeymapInvocationDispatcher.ApplyOutcome(
+                TextBufferState(state.text, selStart, selEnd),
+                handled = true,
             )
-            clearVisualSelection()
-            return opOutcome
+        } else if (vimMode == FfiVimMode.VISUAL_LINE && visualAnchor != null) {
+            visualHead = nextLoc
+            val (selStart, selEnd) = linewiseVisualRange(visualAnchor!!, nextLoc, state.text)
+            KeymapInvocationDispatcher.ApplyOutcome(
+                TextBufferState(state.text, selStart, selEnd),
+                handled = true,
+            )
+        } else {
+            KeymapInvocationDispatcher.ApplyOutcome(state.collapseTo(nextLoc), handled = true)
         }
-
-        if (cmdId in simpleEditAndModeCommands) {
-            return applySimpleCommand(state, invocation, count, keymapMode, onExecuteCommand)
-        }
-
-        val motion = resolveMotion(invocation)
-        if (motion != null) {
-            val isVisual = vimMode == FfiVimMode.VISUAL || vimMode == FfiVimMode.VISUAL_LINE
-            val baseLoc = if (isVisual && visualAnchor != null) {
-                (visualHead ?: state.cursor).coerceIn(0, state.text.length)
-            } else {
-                minOf(state.cursor, state.selectionEnd).coerceIn(0, state.text.length)
-            }
-            val nextLoc = moveByMotion(state.text, baseLoc, motion, count) ?: baseLoc
-            return if (vimMode == FfiVimMode.VISUAL && visualAnchor != null) {
-                visualHead = nextLoc
-                val (selStart, selEnd) = inclusiveVisualRange(visualAnchor!!, nextLoc, state.text)
-                KeymapInvocationDispatcher.ApplyOutcome(
-                    TextBufferState(state.text, selStart, selEnd),
-                    handled = true,
-                )
-            } else if (vimMode == FfiVimMode.VISUAL_LINE && visualAnchor != null) {
-                visualHead = nextLoc
-                val (selStart, selEnd) = linewiseVisualRange(visualAnchor!!, nextLoc, state.text)
-                KeymapInvocationDispatcher.ApplyOutcome(
-                    TextBufferState(state.text, selStart, selEnd),
-                    handled = true,
-                )
-            } else {
-                KeymapInvocationDispatcher.ApplyOutcome(state.collapseTo(nextLoc), handled = true)
-            }
-        }
-
-        return KeymapInvocationDispatcher.ApplyOutcome(state, handled = false)
     }
 
     private fun applySimpleCommand(
@@ -539,7 +546,6 @@ internal class KeymapInvocationSession(
                     host.copyToClipboard(killed)
                     pushUndoIfNotReplaying(state)
                     val updated = text.removeRange(selStart, killEnd)
-                    adjustEmacsMarksForEdit(selStart, killEnd - selStart, 0)
                     KeymapInvocationDispatcher.ApplyOutcome(
                         TextBufferState(updated, selStart.coerceIn(0, updated.length)),
                         handled = true,
@@ -592,7 +598,6 @@ internal class KeymapInvocationSession(
                     host.copyToClipboard(killed)
                     pushUndoIfNotReplaying(state)
                     val updated = text.removeRange(region.first, region.second)
-                    adjustEmacsMarksForEdit(region.first, region.second - region.first, 0)
                     KeymapInvocationDispatcher.ApplyOutcome(
                         TextBufferState(updated, region.first.coerceIn(0, updated.length)),
                         handled = true,
@@ -619,7 +624,6 @@ internal class KeymapInvocationSession(
                 if (!yankText.isNullOrEmpty()) {
                     pushUndoIfNotReplaying(state)
                     val updated = text.replaceRange(selStart, selEnd, yankText)
-                    adjustEmacsMarksForEdit(selStart, selEnd - selStart, yankText.length)
                     val nextCursor = (selStart + yankText.length).coerceIn(0, updated.length)
                     if (fromKillRing) {
                         lastEmacsYank = EmacsYankState(
@@ -661,7 +665,6 @@ internal class KeymapInvocationSession(
                         val nextText = killRing.last()
                         pushUndoIfNotReplaying(state)
                         val updated = text.replaceRange(last.start, validEnd, nextText)
-                        adjustEmacsMarksForEdit(last.start, validEnd - last.start, nextText.length)
                         val nextCursor = (last.start + nextText.length).coerceIn(0, updated.length)
                         lastEmacsYank = EmacsYankState(
                             start = last.start,
@@ -681,12 +684,10 @@ internal class KeymapInvocationSession(
                 KeymapInvocationDispatcher.ApplyOutcome(state, handled = true)
             }
             "emacs.keyboard_quit" -> {
-                isEmacsMarkActive = false
-                clearVisualSelection()
                 if (!isReplayingRepeat) {
                     onExecuteCommand(cmdId)
                 }
-                KeymapInvocationDispatcher.ApplyOutcome(state.collapseTo(selStart), handled = true)
+                applyKeyboardQuit(state)
             }
             "vim.delete_char" -> {
                 val lineEnd = lineEndIndex(text, selStart)
@@ -1836,6 +1837,7 @@ internal class KeymapInvocationSession(
                     deletedAfter = last.deletedAfterInsert,
                     insertedText = inserted,
                 )
+                adjustEmacsMarksForTextChange(opOutcome.state.text, current.text)
                 current = retreatCursorAfterLeavingInsert(current)
                 if (current.text == state.text && undoStack.size > undoDepthBefore) {
                     undoStack.removeLast()
@@ -1863,6 +1865,7 @@ internal class KeymapInvocationSession(
                         deletedAfter = last.deletedAfterInsert,
                         insertedText = inserted,
                     )
+                    adjustEmacsMarksForTextChange(stepOutcome.state.text, current.text)
                     current = retreatCursorAfterLeavingInsert(current)
                 }
                 if (current.text == state.text && undoStack.size > undoDepthBefore) {
@@ -1884,12 +1887,14 @@ internal class KeymapInvocationSession(
             val times = if (hasExplicitCount) repeatCount else replayed.count.toInt().coerceAtLeast(1)
             if (last.deletedBeforeInsert > 0 || last.deletedAfterInsert > 0 || inserted.isNotEmpty()) {
                 for (i in 0 until times) {
+                    val beforeInsert = current.text
                     current = applyRecordedInsert(
                         state = current,
                         deletedBefore = last.deletedBeforeInsert,
                         deletedAfter = last.deletedAfterInsert,
                         insertedText = inserted,
                     )
+                    adjustEmacsMarksForTextChange(beforeInsert, current.text)
                 }
             }
             current = retreatCursorAfterLeavingInsert(current)
@@ -1961,6 +1966,24 @@ internal class KeymapInvocationSession(
             }
         }
         return null
+    }
+
+    private fun adjustEmacsMarksForOutcome(
+        beforeText: String,
+        outcome: KeymapInvocationDispatcher.ApplyOutcome,
+    ) {
+        if (markRing.isEmpty() || beforeText == outcome.state.text) {
+            return
+        }
+        if (outcome.patches.isNotEmpty() &&
+            EditorPendingEditApplier.applyPatchesToText(beforeText, outcome.patches) == outcome.state.text
+        ) {
+            for (patch in outcome.patches.asReversed()) {
+                adjustEmacsMarksForEdit(patch.start, patch.end - patch.start, patch.replacement.length)
+            }
+        } else {
+            adjustEmacsMarksForTextChange(beforeText, outcome.state.text)
+        }
     }
 
     private fun adjustEmacsMarksForTextChange(beforeText: String, afterText: String) {
@@ -2849,6 +2872,28 @@ internal object KeymapInvocationDispatcher {
     }
 }
 
+internal class KeyboardQuitSignalTracker(
+    private var lastHandledToken: Long = 0L,
+) {
+    fun consumeIfChanged(
+        token: Long,
+        session: KeymapInvocationSession,
+        readState: () -> TextBufferState,
+        applyState: (TextBufferState, List<EditorTextPatch>) -> Unit = { _, _ -> },
+    ): Boolean {
+        if (token <= 0L || token == lastHandledToken) {
+            return false
+        }
+        lastHandledToken = token
+        val current = readState()
+        val outcome = session.applyKeyboardQuit(current)
+        if (outcome.state != current) {
+            applyState(outcome.state, outcome.patches)
+        }
+        return true
+    }
+}
+
 private class TypicaImeEditText(context: Context) : EditText(context) {
     val imeGuard = ImeComposingGuard()
     private val decorationMapper = MarkdownDecorationMapper()
@@ -3426,6 +3471,7 @@ fun TypicaMarkdownImeEditor(
     activeFindMatchIndex: Int? = null,
     findRevealToken: Long = 0L,
     editorFocusRequestToken: Long = 0L,
+    keyboardQuitToken: Long = 0L,
 ) {
     val context = LocalContext.current
     val colors = LocalTypicaColors.current
@@ -3450,9 +3496,47 @@ fun TypicaMarkdownImeEditor(
             AndroidEditorCommandHost(context = context) { editTextRef },
         )
     }
+    val keyboardQuitTracker = remember(session) { KeyboardQuitSignalTracker(keyboardQuitToken) }
 
     LaunchedEffect(draft.itemId, draft.detailSyncToken) {
         session.resetDocumentState()
+    }
+
+    LaunchedEffect(session, keyboardQuitToken) {
+        val consumed = keyboardQuitTracker.consumeIfChanged(
+            token = keyboardQuitToken,
+            session = session,
+            readState = {
+                val view = editTextRef
+                if (view != null) {
+                    val selA = view.selectionStart.coerceAtLeast(0)
+                    val selB = view.selectionEnd.coerceAtLeast(0)
+                    TextBufferState(
+                        text = view.text?.toString().orEmpty(),
+                        cursor = minOf(selA, selB),
+                        selectionEnd = maxOf(selA, selB),
+                    )
+                } else {
+                    TextBufferState(
+                        text = draft.content,
+                        cursor = minOf(draft.selectionStart, draft.selectionEnd),
+                        selectionEnd = maxOf(draft.selectionStart, draft.selectionEnd),
+                    )
+                }
+            },
+            applyState = { nextState, patches ->
+                editTextRef?.applyBufferEdit(nextState, patches)
+            },
+        )
+        if (consumed && keymapBridge.keymapMode == FfiKeymapMode.EMACS && keymapBridge.pendingHint != null) {
+            val quitResult = keymapBridge.processKey(
+                HardwareKeyInput("g", ctrl = true),
+                hasActiveComposition = false,
+            )
+            vimModeBadge = quitResult.vimMode
+            pendingHint = quitResult.pendingHint
+            commandBuffer = quitResult.commandBuffer
+        }
     }
 
     DisposableEffect(keymapBridge) {

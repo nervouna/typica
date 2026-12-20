@@ -69,6 +69,7 @@ fun TypicaViewerRouter(
                 activeFindMatchIndex = state.editorFindActiveMatchIndex,
                 findRevealToken = state.editorFindRevealToken,
                 editorFocusRequestToken = editorFocusRequestToken,
+                keyboardQuitToken = state.emacsKeyboardQuitToken,
             )
         }
         FfiItemKind.JSON -> {

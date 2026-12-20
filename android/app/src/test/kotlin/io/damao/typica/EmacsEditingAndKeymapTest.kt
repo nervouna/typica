@@ -7,6 +7,7 @@ import io.damao.typica.editor.HardwareKeyInput
 import io.damao.typica.editor.TextBufferState
 import io.damao.typica.state.TypicaWorkspaceState
 import io.damao.typica.ui.editor.InMemoryEditorCommandHost
+import io.damao.typica.ui.editor.KeyboardQuitSignalTracker
 import io.damao.typica.ui.editor.KeymapInvocationSession
 import io.damao.typica.ui.handleCommandPaletteEmacsQuitKey
 import io.damao.typica.ui.handleEditorFindBarEmacsIsearchKey
@@ -595,6 +596,283 @@ class EmacsEditingAndKeymapTest {
                             onExecuteCommand = state::dispatchCommand,
                         ),
                     )
+                } finally {
+                    bridge.close()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun emacsMarksAdjustAcrossSessionDispatchedEditsWithoutDoubleAdjusting() {
+        val bridge = AndroidKeymapBridge(FfiKeymapMode.EMACS)
+        val host = InMemoryEditorCommandHost()
+        val session = KeymapInvocationSession(host)
+        try {
+            fun invocation(cmdId: String, count: UInt = 1u) = FfiCommandInvocation(
+                commandId = cmdId,
+                count = count,
+                register = null,
+                operator = null,
+                target = null,
+                charArg = null,
+                textArg = null,
+                argsJson = null,
+            )
+
+            var buffer = TextBufferState(text = "abcdef", cursor = 5)
+            fun sendKeys(vararg keys: HardwareKeyInput) {
+                for (key in keys) {
+                    val prevMode = bridge.vimMode
+                    val res = bridge.processKey(key, hasActiveComposition = false)
+                    buffer = session.dispatch(
+                        initialState = buffer,
+                        result = res,
+                        previousVimMode = prevMode,
+                        keymapMode = bridge.keymapMode,
+                    )
+                }
+            }
+
+            sendKeys(HardwareKeyInput("space", ctrl = true))
+            assertEquals(5, session.emacsMark())
+            assertTrue(session.isEmacsMarkActive())
+            sendKeys(HardwareKeyInput("a", ctrl = true))
+            assertEquals(0, buffer.cursor)
+            sendKeys(HardwareKeyInput("d", ctrl = true))
+            assertEquals("bcdef", buffer.text)
+            assertEquals(4, session.emacsMark())
+            assertTrue(session.isEmacsMarkActive())
+            sendKeys(HardwareKeyInput("w", ctrl = true))
+            assertEquals("f", buffer.text)
+            assertEquals("bcde", host.clipboardText)
+            assertFalse(session.isEmacsMarkActive())
+
+            session.resetDocumentState()
+            buffer = TextBufferState(text = "aaaa", cursor = 3)
+            sendKeys(HardwareKeyInput("space", ctrl = true))
+            sendKeys(HardwareKeyInput("a", ctrl = true))
+            sendKeys(HardwareKeyInput("d", ctrl = true))
+            assertEquals("aaa", buffer.text)
+            assertEquals(2, session.emacsMark())
+
+            session.resetDocumentState()
+            buffer = TextBufferState(text = "abcdef", cursor = 5)
+            sendKeys(HardwareKeyInput("space", ctrl = true))
+            buffer = buffer.collapseTo(0)
+            buffer = session.applyInvocation(buffer, invocation("editor.insert_newline")).state
+            assertEquals("\nabcdef", buffer.text)
+            assertEquals(6, session.emacsMark())
+            sendKeys(HardwareKeyInput("/", ctrl = true))
+            assertEquals("abcdef", buffer.text)
+            assertEquals(5, session.emacsMark())
+
+            host.clipboardText = "XY"
+            buffer = buffer.collapseTo(0)
+            buffer = session.applyInvocation(buffer, invocation("editor.paste")).state
+            assertEquals("XYabcdef", buffer.text)
+            assertEquals(7, session.emacsMark())
+            buffer = buffer.collapseTo(2)
+            buffer = session.applyInvocation(buffer, invocation("editor.delete_backward")).state
+            assertEquals("Xabcdef", buffer.text)
+            assertEquals(6, session.emacsMark())
+
+            session.resetDocumentState()
+            buffer = TextBufferState(text = "hello world", cursor = 8)
+            sendKeys(HardwareKeyInput("space", ctrl = true))
+            assertEquals(8, session.emacsMark())
+            buffer = TextBufferState(text = buffer.text, cursor = 0, selectionEnd = 5)
+            buffer = session.applyInvocation(buffer, invocation("editor.toggle_bold")).state
+            assertEquals("**hello** world", buffer.text)
+            assertEquals(12, session.emacsMark())
+
+            session.resetDocumentState()
+            buffer = TextBufferState(text = "abcdef", cursor = 5)
+            sendKeys(HardwareKeyInput("space", ctrl = true))
+            buffer = buffer.collapseTo(0)
+            sendKeys(HardwareKeyInput("d", ctrl = true))
+            assertEquals("bcdef", buffer.text)
+            assertEquals(4, session.emacsMark())
+            sendKeys(HardwareKeyInput("/", ctrl = true))
+            assertEquals("abcdef", buffer.text)
+            assertEquals(5, session.emacsMark())
+            buffer = session.applyInvocation(buffer, invocation("editor.redo")).state
+            assertEquals("bcdef", buffer.text)
+            assertEquals(4, session.emacsMark())
+
+            val killYankSession = KeymapInvocationSession(host)
+            buffer = TextBufferState(text = "one\nalpha beta\ngamma", cursor = 0)
+            buffer = killYankSession.dispatch(
+                initialState = buffer,
+                result = bridge.processKey(HardwareKeyInput("k", ctrl = true), hasActiveComposition = false),
+                keymapMode = bridge.keymapMode,
+            )
+            buffer = buffer.collapseTo(1)
+            buffer = killYankSession.dispatch(
+                initialState = buffer,
+                result = bridge.processKey(HardwareKeyInput("k", ctrl = true), hasActiveComposition = false),
+                keymapMode = bridge.keymapMode,
+            )
+            assertEquals("one\n\ngamma", buffer.text)
+            buffer = TextBufferState(text = "alpha beta\ngamma", cursor = 12)
+            buffer = killYankSession.dispatch(
+                initialState = buffer,
+                result = bridge.processKey(HardwareKeyInput("space", ctrl = true), hasActiveComposition = false),
+                keymapMode = bridge.keymapMode,
+            )
+            assertEquals(12, killYankSession.emacsMark())
+            buffer = buffer.collapseTo(0)
+            buffer = killYankSession.dispatch(
+                initialState = buffer,
+                result = bridge.processKey(HardwareKeyInput("k", ctrl = true), hasActiveComposition = false),
+                keymapMode = bridge.keymapMode,
+            )
+            assertEquals("\ngamma", buffer.text)
+            assertEquals(2, killYankSession.emacsMark())
+            buffer = killYankSession.dispatch(
+                initialState = buffer,
+                result = bridge.processKey(HardwareKeyInput("y", ctrl = true), hasActiveComposition = false),
+                keymapMode = bridge.keymapMode,
+            )
+            assertEquals("alpha beta\ngamma", buffer.text)
+            assertEquals(12, killYankSession.emacsMark())
+            buffer = killYankSession.dispatch(
+                initialState = buffer,
+                result = bridge.processKey(HardwareKeyInput("y", alt = true), hasActiveComposition = false),
+                keymapMode = bridge.keymapMode,
+            )
+            assertEquals("one\ngamma", buffer.text)
+            assertEquals(5, killYankSession.emacsMark())
+        } finally {
+            bridge.close()
+        }
+    }
+
+    @Test
+    fun emacsOverlayKeyboardQuitPropagatesToSessionAndCollapsesSelection() {
+        val blobsDir = tempFolder.newFolder("blobs-emacs-overlay-quit").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            TypicaWorkspaceState(repo).use { state ->
+                state.bootstrapColdStart()
+                state.setKeymapMode(FfiKeymapMode.EMACS)
+                val note = state.createNote(title = "Overlay Quit Note", content = "alpha beta gamma")
+                requireNotNull(note)
+                state.selectItem(note.item.id)
+                state.updateEditorFocus(true)
+
+                val bridge = AndroidKeymapBridge(FfiKeymapMode.EMACS)
+                val host = InMemoryEditorCommandHost()
+                val session = KeymapInvocationSession(host)
+                val tracker = KeyboardQuitSignalTracker(state.uiState.value.emacsKeyboardQuitToken)
+                try {
+                    var buffer = TextBufferState(text = "alpha beta gamma", cursor = 0)
+
+                    fun sendKeys(vararg keys: HardwareKeyInput) {
+                        for (key in keys) {
+                            val prevMode = bridge.vimMode
+                            val res = bridge.processKey(key, hasActiveComposition = false)
+                            buffer = session.dispatch(
+                                initialState = buffer,
+                                result = res,
+                                previousVimMode = prevMode,
+                                keymapMode = bridge.keymapMode,
+                                onExecuteCommand = state::dispatchCommand,
+                            )
+                        }
+                    }
+
+                    sendKeys(HardwareKeyInput("space", ctrl = true))
+                    repeat(5) {
+                        sendKeys(HardwareKeyInput("f", ctrl = true))
+                    }
+                    assertTrue(session.isEmacsMarkActive())
+                    assertEquals(0, session.emacsMark())
+                    assertEquals(5, buffer.cursor)
+
+                    state.dispatchCommand("emacs.isearch_forward")
+                    state.updateEditorFocus(false)
+                    state.updateEditorFindQuery("gamma")
+                    assertTrue(state.uiState.value.isEditorFindVisible)
+                    assertEquals(11, state.uiState.value.editorDraft.selectionStart)
+                    assertEquals(16, state.uiState.value.editorDraft.selectionEnd)
+                    buffer = TextBufferState(text = buffer.text, cursor = 11, selectionEnd = 16)
+
+                    val tokenBeforeFindQuit = state.uiState.value.emacsKeyboardQuitToken
+                    assertTrue(
+                        handleEditorFindBarEmacsIsearchKey(
+                            key = Key.G,
+                            isKeyDown = true,
+                            isCtrlPressed = true,
+                            isAltPressed = false,
+                            isShiftPressed = false,
+                            isMetaPressed = false,
+                            state = state.uiState.value,
+                            onExecuteCommand = state::dispatchCommand,
+                        ),
+                    )
+                    assertFalse(state.uiState.value.isEditorFindVisible)
+                    assertEquals(tokenBeforeFindQuit + 1L, state.uiState.value.emacsKeyboardQuitToken)
+                    assertEquals(11, state.uiState.value.editorDraft.selectionStart)
+                    assertEquals(11, state.uiState.value.editorDraft.selectionEnd)
+
+                    assertTrue(
+                        tracker.consumeIfChanged(
+                            token = state.uiState.value.emacsKeyboardQuitToken,
+                            session = session,
+                            readState = { buffer },
+                            applyState = { next, _ -> buffer = next },
+                        ),
+                    )
+                    assertFalse(session.isEmacsMarkActive())
+                    assertEquals(11, buffer.cursor)
+                    assertEquals(11, buffer.selectionEnd)
+                    assertFalse(
+                        tracker.consumeIfChanged(
+                            token = state.uiState.value.emacsKeyboardQuitToken,
+                            session = session,
+                            readState = { buffer },
+                            applyState = { next, _ -> buffer = next },
+                        ),
+                    )
+
+                    sendKeys(HardwareKeyInput("w", ctrl = true))
+                    assertEquals("alpha beta gamma", buffer.text)
+
+                    buffer = buffer.collapseTo(0)
+                    sendKeys(HardwareKeyInput("space", ctrl = true))
+                    repeat(4) {
+                        sendKeys(HardwareKeyInput("f", ctrl = true))
+                    }
+                    assertTrue(session.isEmacsMarkActive())
+                    state.openCommandPalette()
+                    assertTrue(state.uiState.value.isCommandPaletteVisible)
+                    val tokenBeforePaletteQuit = state.uiState.value.emacsKeyboardQuitToken
+                    assertTrue(
+                        handleCommandPaletteEmacsQuitKey(
+                            key = Key.G,
+                            isKeyDown = true,
+                            isCtrlPressed = true,
+                            isAltPressed = false,
+                            isShiftPressed = false,
+                            isMetaPressed = false,
+                            keymapMode = state.uiState.value.keymapMode,
+                            isAppLocked = state.uiState.value.isAppLocked,
+                            onExecuteCommand = state::dispatchCommand,
+                        ),
+                    )
+                    assertFalse(state.uiState.value.isCommandPaletteVisible)
+                    assertEquals(tokenBeforePaletteQuit + 1L, state.uiState.value.emacsKeyboardQuitToken)
+                    assertTrue(
+                        tracker.consumeIfChanged(
+                            token = state.uiState.value.emacsKeyboardQuitToken,
+                            session = session,
+                            readState = { buffer },
+                            applyState = { next, _ -> buffer = next },
+                        ),
+                    )
+                    assertFalse(session.isEmacsMarkActive())
+                    sendKeys(HardwareKeyInput("w", ctrl = true))
+                    assertEquals("alpha beta gamma", buffer.text)
                 } finally {
                     bridge.close()
                 }
