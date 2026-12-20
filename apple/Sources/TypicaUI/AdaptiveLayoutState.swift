@@ -41,6 +41,12 @@ public enum EditorPresentationMode: String, CaseIterable, Equatable, Sendable {
     }
 }
 
+public enum WorkspaceSplitOrientation: String, Equatable, Sendable {
+    case none
+    case horizontal
+    case vertical
+}
+
 @MainActor
 @Observable
 public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
@@ -113,6 +119,10 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
     public private(set) var tabTitlesByItemId: [String: String] = [:]
     public var lastDispatchedCommandId: String?
     public var compactPath: [CompactNavigationRoute] = []
+    public private(set) var splitOrientation: WorkspaceSplitOrientation = .none
+    public private(set) var activeSplitPaneIndex: Int = 0
+    public private(set) var primaryPaneItemId: String?
+    public private(set) var secondaryPaneItemId: String?
 
     @ObservationIgnored public let editorReplaceBridge = TypicaEditorReplaceBridge()
     @ObservationIgnored private var isApplyingHistoryOrTabTransition: Bool = false
@@ -125,6 +135,24 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
 
     public var canNavigateForward: Bool {
         !navigationForwardStack.isEmpty
+    }
+
+    public var isSplitActive: Bool {
+        splitOrientation != .none
+    }
+
+    public var activeSplitPaneItemId: String? {
+        guard isSplitActive else {
+            return selectedItemId
+        }
+        return activeSplitPaneIndex == 0 ? primaryPaneItemId : secondaryPaneItemId
+    }
+
+    public var inactiveSplitPaneItemId: String? {
+        guard isSplitActive else {
+            return nil
+        }
+        return activeSplitPaneIndex == 0 ? secondaryPaneItemId : primaryPaneItemId
     }
 
     public var editorFindMatchCount: Int {
@@ -206,6 +234,17 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
             }
         }
         selectedItemId = itemId
+        if isSplitActive {
+            if activeSplitPaneIndex == 0 {
+                primaryPaneItemId = itemId
+            } else {
+                secondaryPaneItemId = itemId
+            }
+        } else {
+            primaryPaneItemId = itemId
+            secondaryPaneItemId = nil
+            activeSplitPaneIndex = 0
+        }
         if let itemId {
             if !openTabItemIds.contains(itemId) {
                 openTabItemIds.append(itemId)
@@ -392,11 +431,12 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
     }
 
     public func workspaceStoreDidLockVault(_ store: TypicaWorkspaceStore) {
-        for tabId in openTabItemIds {
-            if let detail = try? store.bridge.getItem(id: tabId) {
-                tabTitlesByItemId[tabId] = detail.item.title
-            } else if store.isItemIdVaultIsolated(tabId) {
-                tabTitlesByItemId.removeValue(forKey: tabId)
+        let paneIds = [primaryPaneItemId, secondaryPaneItemId].compactMap { $0 }
+        for trackedId in Set(openTabItemIds).union(paneIds) {
+            if let detail = try? store.bridge.getItem(id: trackedId) {
+                tabTitlesByItemId[trackedId] = detail.item.title
+            } else if store.isItemIdVaultIsolated(trackedId) {
+                tabTitlesByItemId.removeValue(forKey: trackedId)
             }
         }
         if let detail = store.selectedItemDetail {
@@ -428,7 +468,11 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
 
     public func workspaceStoreDidReloadItems(_ store: TypicaWorkspaceStore) {
         let itemsById = Dictionary(uniqueKeysWithValues: store.items.map { ($0.id, $0) })
-        let trackedIds = Set(openTabItemIds).union(navigationBackStack).union(navigationForwardStack)
+        let paneIds = [primaryPaneItemId, secondaryPaneItemId].compactMap { $0 }
+        let trackedIds = Set(openTabItemIds)
+            .union(navigationBackStack)
+            .union(navigationForwardStack)
+            .union(paneIds)
         for itemId in trackedIds {
             if let item = itemsById[itemId] {
                 if item.deletedAt != nil && !store.trashOnlyFilter {
@@ -590,6 +634,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
             openTabItemIds = remaining
             tabTitlesByItemId.removeValue(forKey: targetId)
             if targetId != selectedItemId {
+                clearPaneItemMatching(targetId)
                 return true
             }
             var searchIndex = removedIndex
@@ -604,6 +649,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
                     return true
                 }
                 if accepted {
+                    clearInactivePaneItemMatching(targetId)
                     trimAdjacentTopHistoryMatchingCurrentSelection()
                     return true
                 }
@@ -615,11 +661,15 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
                 searchIndex = fallbackIndex
             }
             return withoutHistoryRecording {
+                let cleared: Bool
                 if let selectHandler {
-                    return selectHandler(nil)
+                    cleared = selectHandler(nil)
+                } else {
+                    selectItem(nil)
+                    cleared = true
                 }
-                selectItem(nil)
-                return true
+                clearInactivePaneItemMatching(targetId)
+                return cleared
             }
         }
         guard targetId == selectedItemId else {
@@ -627,11 +677,15 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         }
         tabTitlesByItemId.removeValue(forKey: targetId)
         return withoutHistoryRecording {
+            let cleared: Bool
             if let selectHandler {
-                return selectHandler(nil)
+                cleared = selectHandler(nil)
+            } else {
+                selectItem(nil)
+                cleared = true
             }
-            selectItem(nil)
-            return true
+            clearInactivePaneItemMatching(targetId)
+            return cleared
         }
     }
 
@@ -662,9 +716,154 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
     public func removeItemFromNavigation(_ itemId: String) {
         openTabItemIds.removeAll { $0 == itemId }
         tabTitlesByItemId.removeValue(forKey: itemId)
+        clearPaneItemMatching(itemId)
         navigationBackStack = Self.filteringHistory(navigationBackStack, removing: itemId)
         navigationForwardStack = Self.filteringHistory(navigationForwardStack, removing: itemId)
         trimAdjacentTopHistoryMatchingCurrentSelection()
+    }
+
+    public func splitWindowBelow() {
+        applySplit(orientation: .vertical)
+    }
+
+    public func splitWindowRight() {
+        applySplit(orientation: .horizontal)
+    }
+
+    @discardableResult
+    public func deleteOtherWindows(
+        using selectHandler: ((String?) -> Bool)? = nil
+    ) -> Bool {
+        guard splitOrientation != .none else {
+            return false
+        }
+        let survivingItemId = activeSplitPaneIndex == 0
+            ? (primaryPaneItemId ?? selectedItemId)
+            : (secondaryPaneItemId ?? selectedItemId)
+        splitOrientation = .none
+        activeSplitPaneIndex = 0
+        primaryPaneItemId = survivingItemId
+        secondaryPaneItemId = nil
+        applySplitPaneSelection(survivingItemId, paneIndex: 0, using: selectHandler)
+        focusActiveEditorPane()
+        return true
+    }
+
+    @discardableResult
+    public func otherWindow(
+        using selectHandler: ((String?) -> Bool)? = nil
+    ) -> Bool {
+        guard splitOrientation != .none else {
+            return false
+        }
+        let nextIndex = activeSplitPaneIndex == 0 ? 1 : 0
+        return focusSplitPane(index: nextIndex, using: selectHandler)
+    }
+
+    @discardableResult
+    public func focusSplitPane(
+        index: Int,
+        using selectHandler: ((String?) -> Bool)? = nil
+    ) -> Bool {
+        guard splitOrientation != .none, index == 0 || index == 1 else {
+            return false
+        }
+        let targetItemId = index == 0 ? primaryPaneItemId : secondaryPaneItemId
+        if activeSplitPaneIndex == index {
+            focusActiveEditorPane()
+            return true
+        }
+        activeSplitPaneIndex = index
+        applySplitPaneSelection(targetItemId, paneIndex: index, using: selectHandler)
+        focusActiveEditorPane()
+        return true
+    }
+
+    @discardableResult
+    public func closeSplitPane(
+        index: Int,
+        using selectHandler: ((String?) -> Bool)? = nil
+    ) -> Bool {
+        guard splitOrientation != .none, index == 0 || index == 1 else {
+            return false
+        }
+        let survivingItemId = index == 0 ? secondaryPaneItemId : primaryPaneItemId
+        splitOrientation = .none
+        activeSplitPaneIndex = 0
+        primaryPaneItemId = survivingItemId
+        secondaryPaneItemId = nil
+        applySplitPaneSelection(survivingItemId, paneIndex: 0, using: selectHandler)
+        focusActiveEditorPane()
+        return true
+    }
+
+    private func applySplit(orientation: WorkspaceSplitOrientation) {
+        guard orientation != .none else {
+            return
+        }
+        if splitOrientation == .none {
+            primaryPaneItemId = selectedItemId
+            secondaryPaneItemId = selectedItemId
+            activeSplitPaneIndex = 0
+        }
+        splitOrientation = orientation
+        focusActiveEditorPane()
+    }
+
+    private func applySplitPaneSelection(
+        _ targetItemId: String?,
+        paneIndex: Int,
+        using selectHandler: ((String?) -> Bool)?
+    ) {
+        guard selectedItemId != targetItemId else {
+            return
+        }
+        let accepted = withoutHistoryRecording {
+            if let selectHandler {
+                return selectHandler(targetItemId)
+            }
+            selectItem(targetItemId)
+            return true
+        }
+        if !accepted, let targetItemId {
+            if paneIndex == 0 {
+                primaryPaneItemId = nil
+            } else {
+                secondaryPaneItemId = nil
+            }
+            removeItemFromNavigation(targetItemId)
+            _ = withoutHistoryRecording {
+                if let selectHandler {
+                    return selectHandler(nil)
+                }
+                selectItem(nil)
+                return true
+            }
+        }
+    }
+
+    private func focusActiveEditorPane() {
+        focusedPane = .editor
+        isSearchFocused = false
+        isEditorFocused = selectedItemId != nil && !editorDraftLocked
+        focusRequestToken &+= 1
+    }
+
+    private func clearPaneItemMatching(_ itemId: String) {
+        if primaryPaneItemId == itemId {
+            primaryPaneItemId = nil
+        }
+        if secondaryPaneItemId == itemId {
+            secondaryPaneItemId = nil
+        }
+    }
+
+    private func clearInactivePaneItemMatching(_ itemId: String) {
+        if activeSplitPaneIndex == 0 && secondaryPaneItemId == itemId {
+            secondaryPaneItemId = nil
+        } else if activeSplitPaneIndex == 1 && primaryPaneItemId == itemId {
+            primaryPaneItemId = nil
+        }
     }
 
     public func openCommandPalette() {
@@ -1072,6 +1271,10 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         navigationBackStack = []
         navigationForwardStack = []
         compactPath = []
+        splitOrientation = .none
+        activeSplitPaneIndex = 0
+        primaryPaneItemId = nil
+        secondaryPaneItemId = nil
     }
 
     private static func filteringHistory(_ stack: [String], removing targetId: String) -> [String] {

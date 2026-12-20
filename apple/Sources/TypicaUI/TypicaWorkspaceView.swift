@@ -1131,6 +1131,28 @@ public struct TypicaWorkspaceView: View {
 
     @ViewBuilder
     private var detailBodyContent: some View {
+        switch layout.splitOrientation {
+        case .none:
+            activePaneBodyContent
+        case .horizontal:
+            HStack(spacing: 0) {
+                splitPaneContainer(paneIndex: 0)
+                Divider()
+                splitPaneContainer(paneIndex: 1)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .vertical:
+            VStack(spacing: 0) {
+                splitPaneContainer(paneIndex: 0)
+                Divider()
+                splitPaneContainer(paneIndex: 1)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private var activePaneBodyContent: some View {
         if let detail = store.selectedItemDetail {
             if detail.item.deletedAt != nil {
                 trashedItemBanner(detail: detail)
@@ -1152,6 +1174,233 @@ public struct TypicaWorkspaceView: View {
                 description: Text("Select an item or press Cmd+K to open the Command Palette.")
             )
         }
+    }
+
+    private func splitPaneContainer(paneIndex: Int) -> some View {
+        let isActive = layout.activeSplitPaneIndex == paneIndex
+        return VStack(spacing: 0) {
+            splitPaneHeader(paneIndex: paneIndex, isActive: isActive)
+            Divider()
+            Group {
+                if isActive {
+                    activePaneBodyContent
+                } else {
+                    inactiveSplitPaneBody(paneIndex: paneIndex)
+                        .allowsHitTesting(false)
+                        .overlay {
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    _ = dispatcher.focusSplitPane(index: paneIndex)
+                                }
+                        }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(
+                    Color(
+                        typicaHex: isActive
+                            ? store.activeTheme.tokens.accent
+                            : store.activeTheme.tokens.border
+                    ),
+                    lineWidth: isActive ? 1.5 : 0.5
+                )
+        )
+        .padding(2)
+    }
+
+    private func splitPaneHeader(paneIndex: Int, isActive: Bool) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                _ = dispatcher.focusSplitPane(index: paneIndex)
+            } label: {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(
+                            Color(
+                                typicaHex: isActive
+                                    ? store.activeTheme.tokens.accent
+                                    : store.activeTheme.tokens.fgMuted
+                            )
+                        )
+                        .opacity(isActive ? 1.0 : 0.45)
+                        .frame(width: 7, height: 7)
+                    Text("Pane \(paneIndex + 1): \(splitPaneTitle(paneIndex: paneIndex))")
+                        .font(.caption.weight(isActive ? .semibold : .regular))
+                        .lineLimit(1)
+                    if isActive {
+                        Text("Active")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color(typicaHex: store.activeTheme.tokens.accent).opacity(0.16))
+                            .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.accent))
+                            .clipShape(Capsule())
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Spacer()
+
+            if isActive {
+                Button {
+                    _ = dispatcher.deleteOtherWindows()
+                } label: {
+                    Image(systemName: "arrow.down.right.and.arrow.up.left")
+                        .font(.caption)
+                }
+                .buttonStyle(.borderless)
+                .help("Collapse Other Pane")
+            }
+
+            Button {
+                _ = dispatcher.closeSplitPane(index: paneIndex)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption)
+            }
+            .buttonStyle(.borderless)
+            .help("Close Pane")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            Color(
+                typicaHex: isActive
+                    ? store.activeTheme.tokens.bgElevated
+                    : store.activeTheme.tokens.bgSecondary
+            )
+        )
+    }
+
+    private func splitPaneTitle(paneIndex: Int) -> String {
+        let itemId = paneIndex == 0 ? layout.primaryPaneItemId : layout.secondaryPaneItemId
+        guard let itemId else {
+            return "Empty"
+        }
+        if layout.activeSplitPaneIndex == paneIndex {
+            if layout.editorDraftLocked || store.selectedItemDetail?.item.decryptionLocked == true {
+                return "Locked Item"
+            }
+            return tabTitle(for: itemId)
+        }
+        guard let detail = resolveSecondaryPaneDetail(itemId: itemId) else {
+            return "Empty"
+        }
+        if detail.item.decryptionLocked
+            || (store.isItemVaultIsolated(detail.item) && !store.vaultUnlocked) {
+            return "Locked Item"
+        }
+        if detail.item.id == layout.selectedItemId && !layout.editorDraftLocked {
+            let trimmed = layout.editorTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "Untitled" : trimmed
+        }
+        let trimmed = detail.item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Untitled" : trimmed
+    }
+
+    private func resolveSecondaryPaneDetail(itemId: String) -> WorkspaceItemDetail? {
+        if let selected = store.selectedItemDetail, selected.item.id == itemId {
+            return selected
+        }
+        guard let detail = try? store.bridge.getItem(id: itemId) else {
+            return nil
+        }
+        guard detail.item.deletedAt == nil || store.trashOnlyFilter else {
+            return nil
+        }
+        return detail
+    }
+
+    @ViewBuilder
+    private func inactiveSplitPaneBody(paneIndex: Int) -> some View {
+        let targetId = paneIndex == 0 ? layout.primaryPaneItemId : layout.secondaryPaneItemId
+        if let targetId,
+           let detail = resolveSecondaryPaneDetail(itemId: targetId) {
+            VStack(spacing: 0) {
+                if detail.item.deletedAt != nil {
+                    trashedItemBanner(detail: detail)
+                }
+                if detail.item.decryptionLocked
+                    || (store.isItemVaultIsolated(detail.item) && !store.vaultUnlocked) {
+                    ContentUnavailableView(
+                        "Item Locked",
+                        systemImage: "lock.fill",
+                        description: Text("Unlock the vault to view and edit this encrypted item.")
+                    )
+                } else {
+                    inactiveSplitPaneEditorContent(detail: detail, paneIndex: paneIndex)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ContentUnavailableView(
+                "No Item Selected",
+                systemImage: "doc.text",
+                description: Text("Click this pane and select an item to view it here.")
+            )
+        }
+    }
+
+    private func inactiveSplitPaneEditorContent(detail: WorkspaceItemDetail, paneIndex: Int) -> some View {
+        let isSharedWithActive = detail.item.id == layout.selectedItemId && !layout.editorDraftLocked
+        let displayTitle = isSharedWithActive ? layout.editorTitleDraft : detail.item.title
+        let displayContent = isSharedWithActive ? layout.editorContentDraft : (detail.item.contentInline ?? "")
+        return VStack(alignment: .leading, spacing: 12) {
+            Text(displayTitle.isEmpty ? "Untitled" : displayTitle)
+                .font(.title2.weight(.semibold))
+                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgPrimary))
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Divider()
+
+            if detail.item.kind == .markdown {
+                TypicaTextKit2View(
+                    itemId: "\(detail.item.id)-split-\(paneIndex)",
+                    text: .constant(displayContent),
+                    theme: store.activeTheme,
+                    keymapMode: .default,
+                    isLivePreviewEnabled: layout.editorPresentationMode != .source,
+                    isEditable: false,
+                    revealActiveLineSyntax: false
+                )
+                .background(Color(typicaHex: store.activeTheme.tokens.bgPrimary))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if detail.item.kind == .plaintext {
+                TypicaTextKit2View(
+                    itemId: "\(detail.item.id)-split-\(paneIndex)",
+                    text: .constant(displayContent),
+                    theme: store.activeTheme,
+                    keymapMode: .default,
+                    isLivePreviewEnabled: false,
+                    isEditable: false,
+                    revealActiveLineSyntax: false,
+                    isMarkdown: false,
+                    useReadableMeasure: true
+                )
+                .background(Color(typicaHex: store.activeTheme.tokens.bgPrimary))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                TypicaViewerRouterView(
+                    detail: detail,
+                    contentDraft: .constant(displayContent),
+                    bridge: store.bridge,
+                    theme: store.activeTheme,
+                    keymapMode: .default,
+                    onCommand: { commandId in
+                        dispatcher.execute(commandId: commandId)
+                    }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .padding(16)
     }
 
     private func trashedItemBanner(detail: WorkspaceItemDetail) -> some View {
