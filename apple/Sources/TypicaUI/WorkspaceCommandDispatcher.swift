@@ -239,6 +239,84 @@ public struct WorkspaceCommandDispatcher {
         }
     }
 
+    @discardableResult
+    public func splitWindowBelow() -> Bool {
+        guard !store.isAppLocked else {
+            return false
+        }
+        guard commitPendingDraftIfNeeded() else {
+            return false
+        }
+        layout.splitWindowBelow()
+        return true
+    }
+
+    @discardableResult
+    public func splitWindowRight() -> Bool {
+        guard !store.isAppLocked else {
+            return false
+        }
+        guard commitPendingDraftIfNeeded() else {
+            return false
+        }
+        layout.splitWindowRight()
+        return true
+    }
+
+    @discardableResult
+    public func deleteOtherWindows() -> Bool {
+        guard !store.isAppLocked else {
+            return false
+        }
+        guard commitPendingDraftIfNeeded() else {
+            return false
+        }
+        return layout.deleteOtherWindows { nextId in
+            applyValidatedStoreSelection(nextId)
+        }
+    }
+
+    @discardableResult
+    public func otherWindow() -> Bool {
+        guard !store.isAppLocked else {
+            return false
+        }
+        guard commitPendingDraftIfNeeded() else {
+            return false
+        }
+        return layout.otherWindow { nextId in
+            applyValidatedStoreSelection(nextId)
+        }
+    }
+
+    @discardableResult
+    public func focusSplitPane(index: Int) -> Bool {
+        guard !store.isAppLocked else {
+            return false
+        }
+        if layout.activeSplitPaneIndex != index {
+            guard commitPendingDraftIfNeeded() else {
+                return false
+            }
+        }
+        return layout.focusSplitPane(index: index) { nextId in
+            applyValidatedStoreSelection(nextId)
+        }
+    }
+
+    @discardableResult
+    public func closeSplitPane(index: Int) -> Bool {
+        guard !store.isAppLocked else {
+            return false
+        }
+        guard commitPendingDraftIfNeeded() else {
+            return false
+        }
+        return layout.closeSplitPane(index: index) { nextId in
+            applyValidatedStoreSelection(nextId)
+        }
+    }
+
     private func navigateHistory(forward: Bool) -> Bool {
         guard !store.isAppLocked else {
             return false
@@ -433,6 +511,14 @@ public struct WorkspaceCommandDispatcher {
             layout.toggleEditorPreview()
         case "editor.toggle_split":
             layout.toggleEditorSplit()
+        case "emacs.split_window_below":
+            _ = splitWindowBelow()
+        case "emacs.split_window_right":
+            _ = splitWindowRight()
+        case "emacs.delete_other_windows":
+            _ = deleteOtherWindows()
+        case "emacs.other_window":
+            _ = otherWindow()
         case "item.new":
             if commitPendingDraftIfNeeded() {
                 do {
