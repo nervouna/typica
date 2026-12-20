@@ -6,6 +6,7 @@ import io.damao.typica.editor.AndroidKeymapBridge
 import io.damao.typica.editor.HardwareKeyInput
 import io.damao.typica.editor.TextBufferState
 import io.damao.typica.state.TypicaWorkspaceState
+import io.damao.typica.ui.editor.ExternalEditTracker
 import io.damao.typica.ui.editor.InMemoryEditorCommandHost
 import io.damao.typica.ui.editor.KeyboardQuitSignalTracker
 import io.damao.typica.ui.editor.KeymapInvocationSession
@@ -867,6 +868,203 @@ class EmacsEditingAndKeymapTest {
                     assertFalse(session.isEmacsMarkActive())
                     sendKeys(HardwareKeyInput("w", ctrl = true))
                     assertEquals("alpha beta gamma", buffer.text)
+                } finally {
+                    bridge.close()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun emacsExactCoordinateExternalEditsAdjustMarksOnRepeatedText() {
+        val bridge = AndroidKeymapBridge(FfiKeymapMode.EMACS)
+        val host = InMemoryEditorCommandHost()
+        val session = KeymapInvocationSession(host)
+        val tracker = ExternalEditTracker()
+        try {
+            var buffer = TextBufferState(text = "aaaa", cursor = 2)
+            buffer = session.dispatch(
+                initialState = buffer,
+                result = bridge.processKey(HardwareKeyInput("space", ctrl = true), hasActiveComposition = false),
+                keymapMode = bridge.keymapMode,
+            )
+            assertEquals(2, session.emacsMark())
+
+            val beforeInsertAtStart = buffer.collapseTo(0)
+            tracker.onBeforeTextChanged(
+                text = beforeInsertAtStart.text,
+                selectionStart = beforeInsertAtStart.cursor,
+                selectionEnd = beforeInsertAtStart.selectionEnd,
+                start = 0,
+                count = 0,
+                after = 1,
+                isBlocked = false,
+            )
+            tracker.onTextChanged(start = 0, before = 0, count = 1, isBlocked = false)
+            val insertPending = requireNotNull(tracker.consumePendingEdit())
+            assertEquals(0, insertPending.coordinates.editStart)
+            assertEquals(0, insertPending.coordinates.deletedLength)
+            assertEquals(1, insertPending.coordinates.insertedLength)
+
+            buffer = TextBufferState(text = "aaaaa", cursor = 1)
+            session.recordExternalEdit(
+                before = insertPending.before,
+                after = buffer,
+                editStart = insertPending.coordinates.editStart,
+                deletedLength = insertPending.coordinates.deletedLength,
+                insertedLength = insertPending.coordinates.insertedLength,
+            )
+            assertEquals(3, session.emacsMark())
+
+            val beforeDeleteAtStart = buffer.collapseTo(1)
+            tracker.onBeforeTextChanged(
+                text = beforeDeleteAtStart.text,
+                selectionStart = beforeDeleteAtStart.cursor,
+                selectionEnd = beforeDeleteAtStart.selectionEnd,
+                start = 0,
+                count = 1,
+                after = 0,
+                isBlocked = false,
+            )
+            tracker.onTextChanged(start = 0, before = 1, count = 0, isBlocked = false)
+            val deletePending = requireNotNull(tracker.consumePendingEdit())
+            buffer = TextBufferState(text = "aaaa", cursor = 0)
+            session.recordExternalEdit(
+                before = deletePending.before,
+                after = buffer,
+                editStart = deletePending.coordinates.editStart,
+                deletedLength = deletePending.coordinates.deletedLength,
+                insertedLength = deletePending.coordinates.insertedLength,
+            )
+            assertEquals(2, session.emacsMark())
+
+            val beforeInsertAtEnd = buffer.collapseTo(4)
+            buffer = TextBufferState(text = "aaaaa", cursor = 5)
+            session.recordExternalEdit(
+                before = beforeInsertAtEnd,
+                after = buffer,
+                editStart = 4,
+                deletedLength = 0,
+                insertedLength = 1,
+            )
+            assertEquals(2, session.emacsMark())
+
+            val beforeReplaceMiddle = buffer.collapseTo(1)
+            tracker.onBeforeTextChanged(
+                text = beforeReplaceMiddle.text,
+                selectionStart = beforeReplaceMiddle.cursor,
+                selectionEnd = beforeReplaceMiddle.selectionEnd,
+                start = 1,
+                count = 1,
+                after = 1,
+                isBlocked = false,
+            )
+            tracker.onTextChanged(start = 1, before = 1, count = 2, isBlocked = false)
+            val replacePending = requireNotNull(tracker.consumePendingEdit())
+            assertEquals(1, replacePending.coordinates.editStart)
+            assertEquals(1, replacePending.coordinates.deletedLength)
+            assertEquals(2, replacePending.coordinates.insertedLength)
+
+            buffer = TextBufferState(text = "abbaaa", cursor = 3)
+            session.recordExternalEdit(
+                before = replacePending.before,
+                after = buffer,
+                editStart = replacePending.coordinates.editStart,
+                deletedLength = replacePending.coordinates.deletedLength,
+                insertedLength = replacePending.coordinates.insertedLength,
+            )
+            assertEquals(3, session.emacsMark())
+
+            tracker.onBeforeTextChanged(
+                text = buffer.text,
+                selectionStart = buffer.cursor,
+                selectionEnd = buffer.selectionEnd,
+                start = 0,
+                count = 0,
+                after = 1,
+                isBlocked = true,
+            )
+            assertNull(tracker.consumePendingEdit())
+        } finally {
+            bridge.close()
+        }
+    }
+
+    @Test
+    fun emacsOverlayKeyboardQuitInvalidatesYankPopEligibility() {
+        val blobsDir = tempFolder.newFolder("blobs-emacs-quit-yank").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            TypicaWorkspaceState(repo).use { state ->
+                state.bootstrapColdStart()
+                state.setKeymapMode(FfiKeymapMode.EMACS)
+                val note = state.createNote(title = "Overlay Quit Yank", content = "one\ntwo\nthree")
+                requireNotNull(note)
+                state.selectItem(note.item.id)
+                state.updateEditorFocus(true)
+
+                val bridge = AndroidKeymapBridge(FfiKeymapMode.EMACS)
+                val host = InMemoryEditorCommandHost()
+                val session = KeymapInvocationSession(host)
+                val tracker = KeyboardQuitSignalTracker(state.uiState.value.emacsKeyboardQuitToken)
+                try {
+                    var buffer = TextBufferState(text = "one\ntwo\nthree", cursor = 0)
+
+                    fun sendKeys(vararg keys: HardwareKeyInput) {
+                        for (key in keys) {
+                            val prevMode = bridge.vimMode
+                            val res = bridge.processKey(key, hasActiveComposition = false)
+                            buffer = session.dispatch(
+                                initialState = buffer,
+                                result = res,
+                                previousVimMode = prevMode,
+                                keymapMode = bridge.keymapMode,
+                                onExecuteCommand = state::dispatchCommand,
+                            )
+                        }
+                    }
+
+                    sendKeys(HardwareKeyInput("k", ctrl = true))
+                    buffer = buffer.collapseTo(1)
+                    sendKeys(HardwareKeyInput("k", ctrl = true))
+                    assertEquals("\n\nthree", buffer.text)
+                    buffer = buffer.collapseTo(2)
+                    sendKeys(HardwareKeyInput("y", ctrl = true))
+                    assertEquals("\n\ntwothree", buffer.text)
+                    assertTrue(session.isEmacsYankPopEligible())
+
+                    state.openEditorFind(includeReplace = false)
+                    assertTrue(
+                        handleEditorFindBarEmacsIsearchKey(
+                            key = Key.G,
+                            isKeyDown = true,
+                            isCtrlPressed = true,
+                            isAltPressed = false,
+                            isShiftPressed = false,
+                            isMetaPressed = false,
+                            state = state.uiState.value,
+                            onExecuteCommand = state::dispatchCommand,
+                        ),
+                    )
+                    assertTrue(
+                        tracker.consumeIfChanged(
+                            token = state.uiState.value.emacsKeyboardQuitToken,
+                            session = session,
+                            readState = { buffer },
+                            applyState = { next, _ -> buffer = next },
+                        ),
+                    )
+                    assertFalse(session.isEmacsYankPopEligible())
+
+                    sendKeys(HardwareKeyInput("y", alt = true))
+                    assertEquals("\n\ntwothree", buffer.text)
+
+                    sendKeys(HardwareKeyInput("y", ctrl = true))
+                    assertTrue(session.isEmacsYankPopEligible())
+                    val directOutcome = session.applyKeyboardQuit(buffer)
+                    buffer = directOutcome.state
+                    assertFalse(session.isEmacsYankPopEligible())
+                    sendKeys(HardwareKeyInput("y", alt = true))
+                    assertEquals("\n\ntwotwothree", buffer.text)
                 } finally {
                     bridge.close()
                 }
