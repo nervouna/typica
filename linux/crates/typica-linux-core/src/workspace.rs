@@ -5803,6 +5803,23 @@ impl LinuxWorkspaceState {
                     false
                 }
             }
+            CommandId::EmacsIsearchForward | CommandId::EmacsIsearchBackward => {
+                if self.is_active_item_findable()? {
+                    if !self.layout.find_replace.visible
+                        || self.layout.find_replace.query.is_empty()
+                    {
+                        self.layout.open_editor_find(false);
+                    } else if invocation.command == CommandId::EmacsIsearchForward {
+                        self.layout.find_next_editor_match();
+                    } else {
+                        self.layout.find_prev_editor_match();
+                    }
+                } else {
+                    self.layout.close_editor_find();
+                    self.layout.is_search_focused = true;
+                }
+                true
+            }
             CommandId::EditorReplace => {
                 if self.is_active_item_replaceable()? {
                     if !self.layout.find_replace.visible {

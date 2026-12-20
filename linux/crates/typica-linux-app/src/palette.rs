@@ -271,6 +271,16 @@ mod tests {
                 "emacs.other_window",
                 CommandId::EmacsOtherWindow,
             ),
+            (
+                "isearch forward",
+                "emacs.isearch_forward",
+                CommandId::EmacsIsearchForward,
+            ),
+            (
+                "isearch backward",
+                "emacs.isearch_backward",
+                CommandId::EmacsIsearchBackward,
+            ),
         ];
         for (query, canonical_id, expected_cmd) in cases {
             let ranked = rank_palette_entries(query);
