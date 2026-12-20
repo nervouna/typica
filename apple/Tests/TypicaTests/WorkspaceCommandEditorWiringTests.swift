@@ -945,4 +945,422 @@ final class WorkspaceCommandEditorWiringTests: XCTestCase {
         XCTAssertFalse(ctx.layout.isSearchFocused)
         XCTAssertEqual(ctx.layout.editorFindFocusToken, appLockFocusToken)
     }
+
+    func testResolveEditorFindEmacsIsearchCommandAndGuards() {
+        XCTAssertEqual(
+            TypicaWorkspaceView.resolveEditorFindEmacsIsearchCommand(
+                key: KeyEquivalent("s"),
+                modifiers: .control,
+                keymapMode: .emacs,
+                isAppLocked: false,
+                hasPresentedModal: false,
+                isFindPresented: true,
+                isFindBarFocused: true
+            ),
+            "emacs.isearch_forward"
+        )
+        XCTAssertEqual(
+            TypicaWorkspaceView.resolveEditorFindEmacsIsearchCommand(
+                key: KeyEquivalent("r"),
+                modifiers: .control,
+                keymapMode: .emacs,
+                isAppLocked: false,
+                hasPresentedModal: false,
+                isFindPresented: true,
+                isFindBarFocused: true
+            ),
+            "emacs.isearch_backward"
+        )
+        XCTAssertEqual(
+            TypicaWorkspaceView.resolveEditorFindEmacsIsearchCommand(
+                key: KeyEquivalent("S"),
+                modifiers: [.control, .capsLock],
+                keymapMode: .emacs,
+                isAppLocked: false,
+                hasPresentedModal: false,
+                isFindPresented: true,
+                isFindBarFocused: true
+            ),
+            "emacs.isearch_forward"
+        )
+        XCTAssertEqual(
+            TypicaWorkspaceView.resolveEditorFindEmacsIsearchCommand(
+                key: KeyEquivalent("\u{13}"),
+                characters: "\u{13}",
+                modifiers: .control,
+                keymapMode: .emacs,
+                isAppLocked: false,
+                hasPresentedModal: false,
+                isFindPresented: true,
+                isFindBarFocused: true
+            ),
+            "emacs.isearch_forward"
+        )
+        XCTAssertEqual(
+            TypicaWorkspaceView.resolveEditorFindEmacsIsearchCommand(
+                key: KeyEquivalent("\u{12}"),
+                characters: "\u{12}",
+                modifiers: .control,
+                keymapMode: .emacs,
+                isAppLocked: false,
+                hasPresentedModal: false,
+                isFindPresented: true,
+                isFindBarFocused: true
+            ),
+            "emacs.isearch_backward"
+        )
+
+        XCTAssertNil(
+            TypicaWorkspaceView.resolveEditorFindEmacsIsearchCommand(
+                key: KeyEquivalent("s"),
+                modifiers: .control,
+                keymapMode: .default,
+                isAppLocked: false,
+                hasPresentedModal: false,
+                isFindPresented: true,
+                isFindBarFocused: true
+            )
+        )
+        XCTAssertNil(
+            TypicaWorkspaceView.resolveEditorFindEmacsIsearchCommand(
+                key: KeyEquivalent("r"),
+                modifiers: .control,
+                keymapMode: .vim,
+                isAppLocked: false,
+                hasPresentedModal: false,
+                isFindPresented: true,
+                isFindBarFocused: true
+            )
+        )
+        XCTAssertNil(
+            TypicaWorkspaceView.resolveEditorFindEmacsIsearchCommand(
+                key: KeyEquivalent("s"),
+                modifiers: [],
+                keymapMode: .emacs,
+                isAppLocked: false,
+                hasPresentedModal: false,
+                isFindPresented: true,
+                isFindBarFocused: true
+            )
+        )
+        XCTAssertNil(
+            TypicaWorkspaceView.resolveEditorFindEmacsIsearchCommand(
+                key: KeyEquivalent("s"),
+                modifiers: [.control, .command],
+                keymapMode: .emacs,
+                isAppLocked: false,
+                hasPresentedModal: false,
+                isFindPresented: true,
+                isFindBarFocused: true
+            )
+        )
+        XCTAssertNil(
+            TypicaWorkspaceView.resolveEditorFindEmacsIsearchCommand(
+                key: KeyEquivalent("s"),
+                modifiers: [.control, .option],
+                keymapMode: .emacs,
+                isAppLocked: false,
+                hasPresentedModal: false,
+                isFindPresented: true,
+                isFindBarFocused: true
+            )
+        )
+        XCTAssertNil(
+            TypicaWorkspaceView.resolveEditorFindEmacsIsearchCommand(
+                key: KeyEquivalent("s"),
+                modifiers: [.control, .shift],
+                keymapMode: .emacs,
+                isAppLocked: false,
+                hasPresentedModal: false,
+                isFindPresented: true,
+                isFindBarFocused: true
+            )
+        )
+        XCTAssertNil(
+            TypicaWorkspaceView.resolveEditorFindEmacsIsearchCommand(
+                key: KeyEquivalent("g"),
+                modifiers: .control,
+                keymapMode: .emacs,
+                isAppLocked: false,
+                hasPresentedModal: false,
+                isFindPresented: true,
+                isFindBarFocused: true
+            )
+        )
+        XCTAssertNil(
+            TypicaWorkspaceView.resolveEditorFindEmacsIsearchCommand(
+                key: KeyEquivalent("s"),
+                modifiers: .control,
+                keymapMode: .emacs,
+                isAppLocked: true,
+                hasPresentedModal: false,
+                isFindPresented: true,
+                isFindBarFocused: true
+            )
+        )
+        XCTAssertNil(
+            TypicaWorkspaceView.resolveEditorFindEmacsIsearchCommand(
+                key: KeyEquivalent("s"),
+                modifiers: .control,
+                keymapMode: .emacs,
+                isAppLocked: false,
+                hasPresentedModal: true,
+                isFindPresented: true,
+                isFindBarFocused: true
+            )
+        )
+        XCTAssertNil(
+            TypicaWorkspaceView.resolveEditorFindEmacsIsearchCommand(
+                key: KeyEquivalent("s"),
+                modifiers: .control,
+                keymapMode: .emacs,
+                isAppLocked: false,
+                hasPresentedModal: false,
+                isFindPresented: false,
+                isFindBarFocused: true
+            )
+        )
+        XCTAssertNil(
+            TypicaWorkspaceView.resolveEditorFindEmacsIsearchCommand(
+                key: KeyEquivalent("s"),
+                modifiers: .control,
+                keymapMode: .emacs,
+                isAppLocked: false,
+                hasPresentedModal: false,
+                isFindPresented: true,
+                isFindBarFocused: false
+            )
+        )
+    }
+
+    func testDispatchEditorFindEmacsIsearchKeyAdvancesAndRespectsGuards() throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        try ctx.store.setKeymapMode(.emacs)
+        let note = try ctx.store.createItem(
+            title: "Focused Find Isearch",
+            content: "alpha mid alpha tail alpha",
+            kind: .markdown
+        )
+        XCTAssertTrue(ctx.dispatcher.selectItem(note.item.id))
+
+        ctx.dispatcher.execute(commandId: "emacs.isearch_forward")
+        XCTAssertTrue(ctx.layout.isEditorFindPresented)
+        ctx.layout.updateEditorFindQuery("alpha")
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 0, length: 5))
+
+        XCTAssertTrue(
+            TypicaWorkspaceView.dispatchEditorFindEmacsIsearchKey(
+                key: KeyEquivalent("s"),
+                modifiers: .control,
+                keymapMode: ctx.store.keymapMode,
+                isAppLocked: ctx.store.isAppLocked,
+                hasPresentedModal: ctx.layout.hasPresentedModal,
+                isFindPresented: ctx.layout.isEditorFindPresented,
+                isFindBarFocused: true,
+                dispatcher: ctx.dispatcher
+            )
+        )
+        XCTAssertEqual(ctx.layout.lastDispatchedCommandId, "emacs.isearch_forward")
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 10, length: 5))
+
+        XCTAssertTrue(
+            TypicaWorkspaceView.dispatchEditorFindEmacsIsearchKey(
+                key: KeyEquivalent("s"),
+                modifiers: .control,
+                keymapMode: ctx.store.keymapMode,
+                isAppLocked: ctx.store.isAppLocked,
+                hasPresentedModal: ctx.layout.hasPresentedModal,
+                isFindPresented: ctx.layout.isEditorFindPresented,
+                isFindBarFocused: true,
+                dispatcher: ctx.dispatcher
+            )
+        )
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 21, length: 5))
+
+        XCTAssertTrue(
+            TypicaWorkspaceView.dispatchEditorFindEmacsIsearchKey(
+                key: KeyEquivalent("r"),
+                modifiers: .control,
+                keymapMode: ctx.store.keymapMode,
+                isAppLocked: ctx.store.isAppLocked,
+                hasPresentedModal: ctx.layout.hasPresentedModal,
+                isFindPresented: ctx.layout.isEditorFindPresented,
+                isFindBarFocused: true,
+                dispatcher: ctx.dispatcher
+            )
+        )
+        XCTAssertEqual(ctx.layout.lastDispatchedCommandId, "emacs.isearch_backward")
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 10, length: 5))
+
+        ctx.layout.openCommandPalette()
+        XCTAssertTrue(ctx.layout.hasPresentedModal)
+        XCTAssertFalse(
+            TypicaWorkspaceView.dispatchEditorFindEmacsIsearchKey(
+                key: KeyEquivalent("s"),
+                modifiers: .control,
+                keymapMode: ctx.store.keymapMode,
+                isAppLocked: ctx.store.isAppLocked,
+                hasPresentedModal: ctx.layout.hasPresentedModal,
+                isFindPresented: ctx.layout.isEditorFindPresented,
+                isFindBarFocused: true,
+                dispatcher: ctx.dispatcher
+            )
+        )
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 10, length: 5))
+        ctx.layout.closeCommandPalette()
+        XCTAssertFalse(ctx.layout.hasPresentedModal)
+
+        try ctx.store.setKeymapMode(.default)
+        XCTAssertFalse(
+            TypicaWorkspaceView.dispatchEditorFindEmacsIsearchKey(
+                key: KeyEquivalent("s"),
+                modifiers: .control,
+                keymapMode: ctx.store.keymapMode,
+                isAppLocked: ctx.store.isAppLocked,
+                hasPresentedModal: ctx.layout.hasPresentedModal,
+                isFindPresented: ctx.layout.isEditorFindPresented,
+                isFindBarFocused: true,
+                dispatcher: ctx.dispatcher
+            )
+        )
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 10, length: 5))
+
+        try ctx.store.setKeymapMode(.emacs)
+        try ctx.store.setLocalPin("1234")
+        ctx.dispatcher.execute(commandId: "app.lock_app")
+        XCTAssertTrue(ctx.store.isAppLocked)
+        XCTAssertFalse(
+            TypicaWorkspaceView.dispatchEditorFindEmacsIsearchKey(
+                key: KeyEquivalent("s"),
+                modifiers: .control,
+                keymapMode: ctx.store.keymapMode,
+                isAppLocked: ctx.store.isAppLocked,
+                hasPresentedModal: ctx.layout.hasPresentedModal,
+                isFindPresented: true,
+                isFindBarFocused: true,
+                dispatcher: ctx.dispatcher
+            )
+        )
+    }
+
+    func testLiveFindFieldEmacsIsearchKeyboardFlowOnMacOS() throws {
+        #if canImport(AppKit)
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        try ctx.store.setKeymapMode(.emacs)
+        let note = try ctx.store.createItem(
+            title: "Live Isearch",
+            content: "alpha mid alpha tail alpha",
+            kind: .markdown
+        )
+        XCTAssertTrue(ctx.dispatcher.selectItem(note.item.id))
+
+        let hosting = NSHostingView(rootView: TypicaWorkspaceView(store: ctx.store, layout: ctx.layout))
+        hosting.frame = NSRect(x: 0, y: 0, width: 1200, height: 800)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = hosting
+        window.makeKeyAndOrderFront(nil)
+        hosting.layoutSubtreeIfNeeded()
+
+        func waitUntil(timeout: TimeInterval = 2.0, _ condition: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !condition() && Date() < deadline {
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+            }
+            return condition()
+        }
+
+        func findEditableTextView(in view: NSView) -> TypicaMacTextView? {
+            if let tv = view as? TypicaMacTextView, tv.isEditable {
+                return tv
+            }
+            for sub in view.subviews {
+                if let found = findEditableTextView(in: sub) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        func findSearchFieldEditor(in view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField,
+               field.isEditable,
+               field.placeholderString == "Find in item..." {
+                return field
+            }
+            for sub in view.subviews {
+                if let found = findSearchFieldEditor(in: sub) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        XCTAssertTrue(waitUntil { findEditableTextView(in: hosting) != nil })
+        let editorTextView = try XCTUnwrap(findEditableTextView(in: hosting))
+        XCTAssertTrue(window.makeFirstResponder(editorTextView))
+
+        var nextTimestamp: TimeInterval = 1.0
+        func makeCtrlKeyEvent(characters: String, unmodified: String, keyCode: UInt16) throws -> NSEvent {
+            nextTimestamp += 0.1
+            return try XCTUnwrap(
+                NSEvent.keyEvent(
+                    with: .keyDown,
+                    location: .zero,
+                    modifierFlags: [.control],
+                    timestamp: nextTimestamp,
+                    windowNumber: window.windowNumber,
+                    context: nil,
+                    characters: characters,
+                    charactersIgnoringModifiers: unmodified,
+                    isARepeat: false,
+                    keyCode: keyCode
+                )
+            )
+        }
+
+        window.sendEvent(try makeCtrlKeyEvent(characters: "\u{13}", unmodified: "s", keyCode: 1))
+        XCTAssertTrue(waitUntil { ctx.layout.isEditorFindPresented })
+        XCTAssertTrue(waitUntil { findSearchFieldEditor(in: hosting) != nil })
+        let findField = try XCTUnwrap(findSearchFieldEditor(in: hosting))
+        if window.firstResponder !== findField.currentEditor() {
+            window.makeFirstResponder(findField)
+        }
+        XCTAssertTrue(waitUntil {
+            guard let responder = window.firstResponder as? NSText else {
+                return false
+            }
+            return responder === findField || responder.delegate as? NSTextField === findField
+        })
+
+        ctx.layout.updateEditorFindQuery("alpha")
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 0, length: 5))
+
+        window.sendEvent(try makeCtrlKeyEvent(characters: "\u{13}", unmodified: "s", keyCode: 1))
+        XCTAssertTrue(waitUntil { ctx.layout.editorFindActiveMatchRange == NSRange(location: 10, length: 5) })
+
+        window.sendEvent(try makeCtrlKeyEvent(characters: "\u{13}", unmodified: "s", keyCode: 1))
+        XCTAssertTrue(waitUntil { ctx.layout.editorFindActiveMatchRange == NSRange(location: 21, length: 5) })
+
+        window.sendEvent(try makeCtrlKeyEvent(characters: "\u{12}", unmodified: "r", keyCode: 15))
+        XCTAssertTrue(waitUntil { ctx.layout.editorFindActiveMatchRange == NSRange(location: 10, length: 5) })
+
+        try ctx.store.setKeymapMode(.default)
+        _ = waitUntil { editorTextView.keymapCoordinator.keymapMode == .default }
+        window.sendEvent(try makeCtrlKeyEvent(characters: "\u{13}", unmodified: "s", keyCode: 1))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 10, length: 5))
+
+        window.close()
+        #endif
+    }
 }

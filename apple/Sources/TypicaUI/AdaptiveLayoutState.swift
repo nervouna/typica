@@ -185,6 +185,16 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         editorFindMatchRanges.count
     }
 
+    public var hasPresentedModal: Bool {
+        isCommandPalettePresented
+            || isSettingsPresented
+            || isAuthPresented
+            || isShareSheetPresented
+            || isExportSheetPresented
+            || isGraphPresented
+            || isConfigPresented
+    }
+
     public var isEditorDraftDirty: Bool {
         guard selectedItemId != nil, !editorDraftLocked else {
             return false
