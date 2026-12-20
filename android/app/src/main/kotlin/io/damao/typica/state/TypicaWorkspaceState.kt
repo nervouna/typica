@@ -258,6 +258,7 @@ data class WorkspaceUiState(
     val editorFindFocusNonce: Long = 0L,
     val editorFindPromptDirection: EditorFindDirection = EditorFindDirection.FORWARD,
     val vimSearchDirection: EditorFindDirection = EditorFindDirection.FORWARD,
+    val emacsKeyboardQuitToken: Long = 0L,
     val isCommandPaletteVisible: Boolean = false,
     val isThemeStudioVisible: Boolean = false,
     val isAuthVisible: Boolean = false,
@@ -6212,6 +6213,10 @@ class TypicaWorkspaceState(
             }
             "emacs.isearch_forward" -> handleEmacsIsearch(forward = true)
             "emacs.isearch_backward" -> handleEmacsIsearch(forward = false)
+            "emacs.keyboard_quit" -> {
+                performEmacsKeyboardQuit()
+                return
+            }
             "vim.search_forward" -> handleVimSearch(forward = true)
             "vim.search_backward" -> handleVimSearch(forward = false)
             "vim.search_next" -> handleVimSearchRepeat(reverse = false)
@@ -6264,6 +6269,35 @@ class TypicaWorkspaceState(
             "sync.trigger" -> triggerSyncAsync()
         }
         closeCommandPalette()
+    }
+
+    private fun performEmacsKeyboardQuit() {
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return
+            }
+            _uiState.update { state ->
+                val maxLen = state.editorDraft.content.length
+                val collapsedSelection = minOf(
+                    state.editorDraft.selectionStart,
+                    state.editorDraft.selectionEnd,
+                ).coerceIn(0, maxLen)
+                state.copy(
+                    isEditorFindVisible = false,
+                    isEditorReplaceVisible = false,
+                    editorFindPromptDirection = EditorFindDirection.FORWARD,
+                    editorFindMatchRanges = emptyList(),
+                    editorFindActiveMatchIndex = null,
+                    editorFindMatchCount = 0,
+                    isCommandPaletteVisible = false,
+                    editorDraft = state.editorDraft.copy(
+                        selectionStart = collapsedSelection,
+                        selectionEnd = collapsedSelection,
+                    ),
+                    emacsKeyboardQuitToken = state.emacsKeyboardQuitToken + 1L,
+                )
+            }
+        }
     }
 
     private fun handleEmacsIsearch(forward: Boolean) {

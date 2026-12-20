@@ -1898,6 +1898,21 @@ internal fun handleEditorFindBarEmacsIsearchKey(
     if (hasLocalModalOpen || !state.isEditorFindVisible) {
         return false
     }
+    if (!hasPresentedWorkspaceModal(state) &&
+        isEmacsKeyboardQuitShortcut(
+            key = key,
+            isKeyDown = isKeyDown,
+            isCtrlPressed = isCtrlPressed,
+            isAltPressed = isAltPressed,
+            isShiftPressed = isShiftPressed,
+            isMetaPressed = isMetaPressed,
+            keymapMode = state.keymapMode,
+            isAppLocked = state.isAppLocked,
+        )
+    ) {
+        onExecuteCommand("emacs.keyboard_quit")
+        return true
+    }
     val commandId = resolveEmacsIsearchShortcutCommand(
         key = key,
         isKeyDown = isKeyDown,
@@ -1908,6 +1923,34 @@ internal fun handleEditorFindBarEmacsIsearchKey(
         state = state,
     ) ?: return false
     onExecuteCommand(commandId)
+    return true
+}
+
+internal fun handleCommandPaletteEmacsQuitKey(
+    key: Key,
+    isKeyDown: Boolean,
+    isCtrlPressed: Boolean,
+    isAltPressed: Boolean,
+    isShiftPressed: Boolean,
+    isMetaPressed: Boolean,
+    keymapMode: FfiKeymapMode,
+    isAppLocked: Boolean,
+    onExecuteCommand: (String) -> Unit,
+): Boolean {
+    if (!isEmacsKeyboardQuitShortcut(
+            key = key,
+            isKeyDown = isKeyDown,
+            isCtrlPressed = isCtrlPressed,
+            isAltPressed = isAltPressed,
+            isShiftPressed = isShiftPressed,
+            isMetaPressed = isMetaPressed,
+            keymapMode = keymapMode,
+            isAppLocked = isAppLocked,
+        )
+    ) {
+        return false
+    }
+    onExecuteCommand("emacs.keyboard_quit")
     return true
 }
 
@@ -2643,10 +2686,24 @@ fun CommandPaletteDialog(
     onQueryChange: (String) -> Unit,
     onExecuteCommand: (String) -> Unit,
     onDismiss: () -> Unit,
+    keymapMode: FfiKeymapMode = FfiKeymapMode.DEFAULT,
 ) {
     val colors = LocalTypicaColors.current
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier.onPreviewKeyEvent { keyEvent ->
+            handleCommandPaletteEmacsQuitKey(
+                key = keyEvent.key,
+                isKeyDown = keyEvent.type == KeyEventType.KeyDown,
+                isCtrlPressed = keyEvent.isCtrlPressed,
+                isAltPressed = keyEvent.isAltPressed,
+                isShiftPressed = keyEvent.isShiftPressed,
+                isMetaPressed = keyEvent.isMetaPressed,
+                keymapMode = keymapMode,
+                isAppLocked = false,
+                onExecuteCommand = onExecuteCommand,
+            )
+        },
         title = { Text("Command Palette") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

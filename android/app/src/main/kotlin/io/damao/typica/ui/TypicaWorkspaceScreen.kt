@@ -850,6 +850,7 @@ fun TypicaWorkspaceScreen(
                 onQueryChange = workspaceState::updateCommandPaletteQuery,
                 onExecuteCommand = workspaceState::dispatchCommand,
                 onDismiss = workspaceState::closeCommandPalette,
+                keymapMode = state.keymapMode,
             )
         }
 
@@ -1387,6 +1388,24 @@ internal fun resolveEmacsIsearchShortcutCommand(
     }
 }
 
+internal fun isEmacsKeyboardQuitShortcut(
+    key: Key,
+    isKeyDown: Boolean,
+    isCtrlPressed: Boolean,
+    isAltPressed: Boolean,
+    isShiftPressed: Boolean,
+    isMetaPressed: Boolean,
+    keymapMode: FfiKeymapMode,
+    isAppLocked: Boolean,
+): Boolean = isKeyDown &&
+    keymapMode == FfiKeymapMode.EMACS &&
+    !isAppLocked &&
+    isCtrlPressed &&
+    !isAltPressed &&
+    !isShiftPressed &&
+    !isMetaPressed &&
+    key == Key.G
+
 internal fun handleWorkspaceShortcutKey(
     key: Key,
     isKeyDown: Boolean,
@@ -1400,6 +1419,23 @@ internal fun handleWorkspaceShortcutKey(
     if (!isKeyDown || !isShortcutModifierPressed || workspaceState.uiState.value.isAppLocked) {
         return false
     }
+    val state = workspaceState.uiState.value
+    if (isEmacsKeyboardQuitShortcut(
+            key = key,
+            isKeyDown = isKeyDown,
+            isCtrlPressed = isCtrlPressed,
+            isAltPressed = isAltPressed,
+            isShiftPressed = isShiftPressed,
+            isMetaPressed = isMetaPressed,
+            keymapMode = state.keymapMode,
+            isAppLocked = state.isAppLocked,
+        ) &&
+        !state.editorDraft.isFocused &&
+        (state.isCommandPaletteVisible || (!hasPresentedWorkspaceModal(state) && state.isEditorFindVisible))
+    ) {
+        workspaceState.dispatchCommand("emacs.keyboard_quit")
+        return true
+    }
     val emacsIsearchCommand = resolveEmacsIsearchShortcutCommand(
         key = key,
         isKeyDown = isKeyDown,
@@ -1407,7 +1443,7 @@ internal fun handleWorkspaceShortcutKey(
         isAltPressed = isAltPressed,
         isShiftPressed = isShiftPressed,
         isMetaPressed = isMetaPressed,
-        state = workspaceState.uiState.value,
+        state = state,
     )
     if (emacsIsearchCommand != null) {
         workspaceState.dispatchCommand(emacsIsearchCommand)
