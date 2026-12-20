@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod config;
+pub mod emacs_editor;
 pub mod error;
 pub mod ime;
 pub mod keymap;
@@ -29,6 +30,7 @@ pub use config::{
     WorkspaceConfigState, parse_keymap_mode_value, validate_config_base_revision_input,
     validate_config_key, validate_keymap_config_value,
 };
+pub use emacs_editor::{EmacsEditorOutcome, EmacsEditorState};
 pub use error::LinuxCoreError;
 #[cfg(target_os = "linux")]
 pub use ime::LinuxImeSwitcher;
