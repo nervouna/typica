@@ -889,11 +889,7 @@ internal class KeymapInvocationSession(
         }
 
         val (start, end, linewise) = resolved ?: return KeymapInvocationDispatcher.ApplyOutcome(state, handled = true)
-        if (end <= start && op != FfiVimOperator.INDENT && op != FfiVimOperator.OUTDENT) {
-            return KeymapInvocationDispatcher.ApplyOutcome(state.collapseTo(selStart), handled = true)
-        }
-
-        val visualRepeat = if (fromVisual) {
+        val visualRepeat = if (fromVisual && end >= start) {
             if (previousVimMode == FfiVimMode.VISUAL_LINE) {
                 VisualRepeatSelection(
                     mode = VisualRepeatMode.LINEWISE,
@@ -909,6 +905,20 @@ internal class KeymapInvocationSession(
         } else {
             null
         }
+        if (end <= start && op != FfiVimOperator.INDENT && op != FfiVimOperator.OUTDENT) {
+            if (op == FfiVimOperator.CHANGE) {
+                val next = state.collapseTo(start.coerceIn(0, len))
+                recordChangeRepeatAndInsert(
+                    invocation = invocation,
+                    next = next,
+                    keymapMode = keymapMode,
+                    didRecordUndo = false,
+                    visualRepeat = visualRepeat,
+                )
+                return KeymapInvocationDispatcher.ApplyOutcome(next, handled = true)
+            }
+            return KeymapInvocationDispatcher.ApplyOutcome(state.collapseTo(selStart), handled = true)
+        }
 
         return when (op) {
             FfiVimOperator.YANK -> {
@@ -923,24 +933,16 @@ internal class KeymapInvocationSession(
                 val replacement = if (op == FfiVimOperator.CHANGE && linewise && deleted.endsWith('\n')) "\n" else ""
                 val updated = text.replaceRange(start, end, replacement)
                 val next = TextBufferState(updated, start.coerceIn(0, updated.length))
-                if (!isReplayingRepeat) {
-                    lastRepeatableEdit = RepeatableEdit(
+                if (op == FfiVimOperator.CHANGE) {
+                    recordChangeRepeatAndInsert(
                         invocation = invocation,
-                        deletedBeforeInsert = 0,
-                        deletedAfterInsert = 0,
-                        insertedText = if (op == FfiVimOperator.CHANGE) "" else null,
-                        visualSelection = visualRepeat,
+                        next = next,
+                        keymapMode = keymapMode,
+                        didRecordUndo = true,
+                        visualRepeat = visualRepeat,
                     )
-                    if (op == FfiVimOperator.CHANGE) {
-                        beginInsertRecording(
-                            entryInvocation = invocation,
-                            isMutatingEntry = true,
-                            state = next,
-                            keymapMode = keymapMode,
-                            didRecordUndo = true,
-                            visualSelection = visualRepeat,
-                        )
-                    }
+                } else {
+                    recordNonInsertRepeatable(invocation, visualRepeat)
                 }
                 KeymapInvocationDispatcher.ApplyOutcome(
                     next,
@@ -1111,25 +1113,16 @@ internal class KeymapInvocationSession(
                 val end = advanceCodePoints(text, upper, 1, text.length)
                 Triple(lower, end, false)
             }
-            FfiVimMotion.RepeatFind -> {
+            FfiVimMotion.RepeatFind, FfiVimMotion.RepeatFindReverse -> {
                 val mem = lastFindChar ?: return null
-                val mapped = when {
-                    mem.forward && mem.till -> FfiVimMotion.TillCharForward(mem.ch)
-                    mem.forward -> FfiVimMotion.FindCharForward(mem.ch)
-                    mem.till -> FfiVimMotion.TillCharBackward(mem.ch)
-                    else -> FfiVimMotion.FindCharBackward(mem.ch)
+                val forward = if (motion == FfiVimMotion.RepeatFind) mem.forward else !mem.forward
+                val dest = resolveSearchLocation(text, cursor, motion, count) ?: return null
+                if (forward) {
+                    val end = advanceCodePoints(text, dest, 1, text.length)
+                    Triple(minOf(cursor, end), maxOf(cursor, end), false)
+                } else {
+                    Triple(minOf(cursor, dest), maxOf(cursor, dest), false)
                 }
-                resolveOperatorMotionRange(text, cursor, mapped, count, isChange)
-            }
-            FfiVimMotion.RepeatFindReverse -> {
-                val mem = lastFindChar ?: return null
-                val mapped = when {
-                    !mem.forward && mem.till -> FfiVimMotion.TillCharForward(mem.ch)
-                    !mem.forward -> FfiVimMotion.FindCharForward(mem.ch)
-                    mem.till -> FfiVimMotion.TillCharBackward(mem.ch)
-                    else -> FfiVimMotion.FindCharBackward(mem.ch)
-                }
-                resolveOperatorMotionRange(text, cursor, mapped, count, isChange)
             }
         }
     }
@@ -1233,11 +1226,27 @@ internal class KeymapInvocationSession(
                 findCharOnLine(text, clamped, motion.ch, forward = false, till = true, count = count)
             FfiVimMotion.RepeatFind -> {
                 val mem = lastFindChar ?: return null
-                findCharOnLine(text, clamped, mem.ch, forward = mem.forward, till = mem.till, count = count)
+                findCharOnLine(
+                    text,
+                    clamped,
+                    mem.ch,
+                    forward = mem.forward,
+                    till = mem.till,
+                    count = count,
+                    skipAdjacent = mem.till,
+                )
             }
             FfiVimMotion.RepeatFindReverse -> {
                 val mem = lastFindChar ?: return null
-                findCharOnLine(text, clamped, mem.ch, forward = !mem.forward, till = mem.till, count = count)
+                findCharOnLine(
+                    text,
+                    clamped,
+                    mem.ch,
+                    forward = !mem.forward,
+                    till = mem.till,
+                    count = count,
+                    skipAdjacent = mem.till,
+                )
             }
             else -> null
         }
@@ -1456,6 +1465,33 @@ internal class KeymapInvocationSession(
         clearVisualSelection()
         pendingInsertSession = null
         return KeymapInvocationDispatcher.ApplyOutcome(current, handled = true)
+    }
+
+    private fun recordChangeRepeatAndInsert(
+        invocation: FfiCommandInvocation,
+        next: TextBufferState,
+        keymapMode: FfiKeymapMode,
+        didRecordUndo: Boolean,
+        visualRepeat: VisualRepeatSelection?,
+    ) {
+        if (isReplayingRepeat) {
+            return
+        }
+        lastRepeatableEdit = RepeatableEdit(
+            invocation = invocation,
+            deletedBeforeInsert = 0,
+            deletedAfterInsert = 0,
+            insertedText = "",
+            visualSelection = visualRepeat,
+        )
+        beginInsertRecording(
+            entryInvocation = invocation,
+            isMutatingEntry = true,
+            state = next,
+            keymapMode = keymapMode,
+            didRecordUndo = didRecordUndo,
+            visualSelection = visualRepeat,
+        )
     }
 
     private fun recordNonInsertRepeatable(
@@ -2075,6 +2111,7 @@ internal class KeymapInvocationSession(
         forward: Boolean,
         till: Boolean,
         count: Int,
+        skipAdjacent: Boolean = false,
     ): Int? {
         if (ch.isEmpty() || text.isEmpty()) {
             return null
@@ -2085,6 +2122,9 @@ internal class KeymapInvocationSession(
         var remaining = count
         if (forward) {
             var pos = advanceCodePoints(text, cursor, 1, lineEnd)
+            if (till && skipAdjacent && pos < lineEnd && Character.codePointAt(text, pos) == targetCp) {
+                pos = advanceCodePoints(text, pos, 1, lineEnd)
+            }
             while (pos < lineEnd) {
                 val cp = Character.codePointAt(text, pos)
                 if (cp == targetCp) {
@@ -2097,6 +2137,12 @@ internal class KeymapInvocationSession(
             }
         } else {
             var pos = cursor
+            if (till && skipAdjacent && pos > lineStart) {
+                val prevCp = Character.codePointBefore(text, pos)
+                if (prevCp == targetCp) {
+                    pos -= Character.charCount(prevCp)
+                }
+            }
             while (pos > lineStart) {
                 val prevCp = Character.codePointBefore(text, pos)
                 val charStart = pos - Character.charCount(prevCp)
