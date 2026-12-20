@@ -734,4 +734,90 @@ public sealed class WorkspaceNavigationAndFocusTests : IDisposable
             Assert.False(o.IsSearchFocused);
         });
     }
+
+    [Fact]
+    public void ItemListReplacementBatchesNavigationPruningAcrossFilterAndRefresh()
+    {
+        var (bridge, store, layout, dispatcher, _) = CreateWorkspace("batched-prune");
+        using var scopeBridge = bridge;
+
+        var folderA = store.CreateFolder("Folder A")!;
+        var folderB = store.CreateFolder("Folder B")!;
+
+        var itemA1 = bridge.CreateItem(new FfiItemCreate(null, FfiItemKind.Markdown, "Alpha 1", "Body A1", folderA.Id, [], false, false));
+        var itemA2 = bridge.CreateItem(new FfiItemCreate(null, FfiItemKind.Markdown, "Alpha 2", "Body A2", folderA.Id, [], false, false));
+        var itemA3 = bridge.CreateItem(new FfiItemCreate(null, FfiItemKind.Markdown, "Alpha 3", "Body A3", folderA.Id, [], false, false));
+        var itemA4 = bridge.CreateItem(new FfiItemCreate(null, FfiItemKind.Markdown, "Alpha 4", "Body A4", folderA.Id, [], false, false));
+
+        var folderBItems = new List<FfiItemDetail>();
+        for (var i = 0; i < 12; i++)
+        {
+            folderBItems.Add(bridge.CreateItem(new FfiItemCreate(
+                null,
+                FfiItemKind.Markdown,
+                $"Beta {i}",
+                $"Body B{i}",
+                folderB.Id,
+                [],
+                false,
+                false)));
+        }
+
+        store.RefreshFromStorage();
+        Assert.Empty(layout.OpenTabItemIds);
+
+        Assert.True(dispatcher.SelectItem(itemA1.Item.Id));
+        Assert.True(dispatcher.SelectItem(itemA2.Item.Id));
+        Assert.True(dispatcher.SelectItem(itemA3.Item.Id));
+        Assert.True(dispatcher.SelectItem(itemA4.Item.Id));
+        Assert.True(dispatcher.Execute("nav.back"));
+
+        Assert.Equal(itemA3.Item.Id, layout.SelectedItemId);
+        Assert.Equal(new[] { itemA1.Item.Id, itemA2.Item.Id }, layout.NavigationBackStack);
+        Assert.Equal(new[] { itemA4.Item.Id }, layout.NavigationForwardStack);
+
+        var collectionChangedCount = 0;
+        store.Items.CollectionChanged += (_, _) => collectionChangedCount++;
+
+        var pruneBeforeRefreshAll = layout.NavigationPruneCount;
+        var lookupBeforeRefreshAll = store.ItemDetailLookupCount;
+        store.RefreshFromStorage();
+
+        Assert.Equal(17, collectionChangedCount);
+        Assert.Equal(16, store.Items.Count);
+        Assert.Equal(1, layout.NavigationPruneCount - pruneBeforeRefreshAll);
+        Assert.Equal(0, store.ItemDetailLookupCount - lookupBeforeRefreshAll);
+
+        collectionChangedCount = 0;
+        var pruneBeforeFilter = layout.NavigationPruneCount;
+        var lookupBeforeFilter = store.ItemDetailLookupCount;
+        dispatcher.SelectFolder(folderB.Id);
+
+        Assert.Equal(13, collectionChangedCount);
+        Assert.Equal(12, store.Items.Count);
+        Assert.Equal(1, layout.NavigationPruneCount - pruneBeforeFilter);
+        Assert.Equal(4, store.ItemDetailLookupCount - lookupBeforeFilter);
+        Assert.Contains(itemA1.Item.Id, layout.OpenTabItemIds);
+        Assert.Contains(itemA2.Item.Id, layout.OpenTabItemIds);
+        Assert.Contains(itemA3.Item.Id, layout.OpenTabItemIds);
+        Assert.Contains(itemA4.Item.Id, layout.OpenTabItemIds);
+
+        bridge.DeleteItem(itemA2.Item.Id, permanent: true);
+        bridge.DeleteItem(folderBItems[0].Item.Id, permanent: false);
+
+        collectionChangedCount = 0;
+        var pruneBeforeRefreshFiltered = layout.NavigationPruneCount;
+        var lookupBeforeRefreshFiltered = store.ItemDetailLookupCount;
+        store.RefreshFromStorage();
+
+        Assert.Equal(12, collectionChangedCount);
+        Assert.Equal(11, store.Items.Count);
+        Assert.Equal(1, layout.NavigationPruneCount - pruneBeforeRefreshFiltered);
+        Assert.Equal(4, store.ItemDetailLookupCount - lookupBeforeRefreshFiltered);
+        Assert.DoesNotContain(itemA2.Item.Id, layout.OpenTabItemIds);
+        Assert.DoesNotContain(itemA2.Item.Id, layout.NavigationBackStack);
+        Assert.Contains(itemA1.Item.Id, layout.OpenTabItemIds);
+        Assert.Contains(itemA3.Item.Id, layout.OpenTabItemIds);
+        Assert.Contains(itemA4.Item.Id, layout.OpenTabItemIds);
+    }
 }

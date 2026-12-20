@@ -780,6 +780,8 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
         }
     }
 
+    internal int NavigationPruneCount { get; private set; }
+
     internal string CurrentDraftContent => _attachedStore?.DraftContent ?? string.Empty;
 
     public static bool SupportsInEditorFind(FfiItem item)
@@ -808,6 +810,7 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
         {
             _attachedStore.PropertyChanged -= OnAttachedStorePropertyChanged;
             _attachedStore.FilterUpdated -= OnAttachedStoreFilterUpdated;
+            _attachedStore.ItemsReplaced -= OnAttachedStoreItemsReplaced;
             _attachedStore.Items.CollectionChanged -= OnAttachedStoreItemsCollectionChanged;
         }
         if (!ReferenceEquals(_attachedStore, store))
@@ -815,6 +818,7 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
             _attachedStore = store;
             _attachedStore.PropertyChanged += OnAttachedStorePropertyChanged;
             _attachedStore.FilterUpdated += OnAttachedStoreFilterUpdated;
+            _attachedStore.ItemsReplaced += OnAttachedStoreItemsReplaced;
             _attachedStore.Items.CollectionChanged += OnAttachedStoreItemsCollectionChanged;
         }
         _isAppLocked = isAppLocked;
@@ -1421,6 +1425,15 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
 
     private void OnAttachedStoreItemsCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
+        if (_attachedStore?.IsReplacingItems == true)
+        {
+            return;
+        }
+        PruneInvalidNavigationItems(clearStoreSelectionIfInvalid: false);
+    }
+
+    private void OnAttachedStoreItemsReplaced()
+    {
         PruneInvalidNavigationItems(clearStoreSelectionIfInvalid: false);
     }
 
@@ -1557,6 +1570,8 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
         {
             return;
         }
+
+        NavigationPruneCount++;
 
         var itemsById = new Dictionary<string, FfiItem>(StringComparer.Ordinal);
         foreach (var item in _attachedStore.Items)

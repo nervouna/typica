@@ -124,6 +124,8 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
     private bool _isWatching;
     private FfiWatchReport? _lastWatchReport;
     private bool _isRedactingForLock;
+    private int _itemsReplacementDepth;
+    private int _itemDetailLookupCount;
     private bool _disposed;
 
     public WorkspaceStore(
@@ -189,12 +191,17 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
 
     internal bool IsRedactingForLock => _isRedactingForLock;
 
+    internal bool IsReplacingItems => _itemsReplacementDepth > 0;
+
+    internal int ItemDetailLookupCount => Volatile.Read(ref _itemDetailLookupCount);
+
     internal FfiItemDetail? TryGetItemDetail(string itemId)
     {
         if (_disposed || string.IsNullOrWhiteSpace(itemId))
         {
             return null;
         }
+        Interlocked.Increment(ref _itemDetailLookupCount);
         try
         {
             return _bridge.GetItem(itemId);
@@ -263,6 +270,8 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
     public event PropertyChangedEventHandler? PropertyChanged;
 
     public event Action? FilterUpdated;
+
+    internal event Action? ItemsReplaced;
 
     public event Action<FfiKeymapMode, string?>? KeymapChanged;
 
@@ -4178,6 +4187,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
 
     private void ReloadFilteredItemsSafe()
     {
+        _itemsReplacementDepth++;
         try
         {
             ReloadFilteredItems();
@@ -4187,6 +4197,10 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         catch (Exception ex)
         {
             LastError = ex.Message;
+        }
+        finally
+        {
+            _itemsReplacementDepth--;
         }
         FilterUpdated?.Invoke();
     }
@@ -5207,12 +5221,31 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         }
     }
 
-    private static void ReplaceCollection<T>(ObservableCollection<T> target, IReadOnlyList<T> next)
+    private void ReplaceCollection<T>(ObservableCollection<T> target, IReadOnlyList<T> next)
     {
-        target.Clear();
-        foreach (var item in next)
+        var isItems = ReferenceEquals(target, Items);
+        if (isItems)
         {
-            target.Add(item);
+            _itemsReplacementDepth++;
+        }
+        try
+        {
+            target.Clear();
+            foreach (var item in next)
+            {
+                target.Add(item);
+            }
+        }
+        finally
+        {
+            if (isItems)
+            {
+                _itemsReplacementDepth--;
+                if (_itemsReplacementDepth == 0)
+                {
+                    ItemsReplaced?.Invoke();
+                }
+            }
         }
     }
 
