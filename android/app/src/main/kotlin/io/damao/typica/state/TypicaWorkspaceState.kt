@@ -4542,13 +4542,14 @@ class TypicaWorkspaceState(
             }
             val selStart = current.editorDraft.selectionStart
             val selEnd = current.editorDraft.selectionEnd
-            val activeIdx = current.editorFindActiveMatchIndex
-            val nextIndex = if (activeIdx != null &&
-                activeIdx in matches.indices &&
-                matches[activeIdx].start == selStart &&
-                matches[activeIdx].end == selEnd
-            ) {
-                (activeIdx + 1) % matches.size
+            val matchedIdx = resolveSelectedMatchIndex(
+                matches = matches,
+                activeIdx = current.editorFindActiveMatchIndex,
+                selStart = selStart,
+                selEnd = selEnd,
+            )
+            val nextIndex = if (matchedIdx >= 0) {
+                (matchedIdx + 1) % matches.size
             } else {
                 matches.indexOfFirst { it.start >= selStart }.let { if (it >= 0) it else 0 }
             }
@@ -4608,13 +4609,14 @@ class TypicaWorkspaceState(
             }
             val selStart = current.editorDraft.selectionStart
             val selEnd = current.editorDraft.selectionEnd
-            val activeIdx = current.editorFindActiveMatchIndex
-            val prevIndex = if (activeIdx != null &&
-                activeIdx in matches.indices &&
-                matches[activeIdx].start == selStart &&
-                matches[activeIdx].end == selEnd
-            ) {
-                (activeIdx - 1 + matches.size) % matches.size
+            val matchedIdx = resolveSelectedMatchIndex(
+                matches = matches,
+                activeIdx = current.editorFindActiveMatchIndex,
+                selStart = selStart,
+                selEnd = selEnd,
+            )
+            val prevIndex = if (matchedIdx >= 0) {
+                (matchedIdx - 1 + matches.size) % matches.size
             } else {
                 matches.indexOfLast { it.start < selStart }.let { if (it >= 0) it else matches.lastIndex }
             }
@@ -4632,6 +4634,26 @@ class TypicaWorkspaceState(
                 )
             }
             return true
+        }
+    }
+
+    private fun resolveSelectedMatchIndex(
+        matches: List<EditorFindMatch>,
+        activeIdx: Int?,
+        selStart: Int,
+        selEnd: Int,
+    ): Int {
+        if (activeIdx != null &&
+            activeIdx in matches.indices &&
+            matches[activeIdx].start == selStart &&
+            matches[activeIdx].end == selEnd
+        ) {
+            return activeIdx
+        }
+        return if (activeIdx == null) {
+            matches.indexOfFirst { it.start == selStart && it.end == selEnd }
+        } else {
+            -1
         }
     }
 
