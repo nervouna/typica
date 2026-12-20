@@ -281,6 +281,36 @@ mod tests {
                 "emacs.isearch_backward",
                 CommandId::EmacsIsearchBackward,
             ),
+            (
+                "vim search forward",
+                "vim.search_forward",
+                CommandId::VimSearchForward,
+            ),
+            (
+                "vim search backward",
+                "vim.search_backward",
+                CommandId::VimSearchBackward,
+            ),
+            (
+                "vim search next",
+                "vim.search_next",
+                CommandId::VimSearchNext,
+            ),
+            (
+                "vim search previous",
+                "vim.search_prev",
+                CommandId::VimSearchPrev,
+            ),
+            (
+                "emacs find file",
+                "emacs.find_file",
+                CommandId::EmacsFindFile,
+            ),
+            (
+                "emacs execute command",
+                "emacs.execute_extended_command",
+                CommandId::EmacsExecuteExtendedCommand,
+            ),
         ];
         for (query, canonical_id, expected_cmd) in cases {
             let ranked = rank_palette_entries(query);

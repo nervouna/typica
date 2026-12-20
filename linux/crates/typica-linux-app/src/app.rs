@@ -30,7 +30,7 @@ use typica_linux_core::{
     SearchMode, SecretKeyring, ShareCreateTicket, ShareExpiryPreset, ShareLoadTicket,
     ShareRevokeTicket, SplitOrientation, SyncReport, SyncRunOutcome, TextBufferEdit,
     ThemeStudioDraft, TokenCreateTicket, TokenExpiryPreset, TokenLoadTicket, TokenRevokeTicket,
-    VaultRotationExecution, VaultRotationOutcome, WorkspaceSearchHit,
+    VaultRotationExecution, VaultRotationOutcome, VimSearchDirection, WorkspaceSearchHit,
 };
 use typica_model::{
     AiIndexPolicy, AiIndexStatus, EncryptionMode, Folder, ItemKind, ItemRevision, Tag,
@@ -574,6 +574,95 @@ fn should_focus_find_entry_on_isearch(
     is_find_visible: bool,
 ) -> bool {
     is_find_visible && (!was_visible || !had_query)
+}
+
+fn should_focus_find_entry_for_command(
+    command: CommandId,
+    was_visible: bool,
+    had_query: bool,
+    is_find_visible: bool,
+) -> bool {
+    if matches!(
+        command,
+        CommandId::EditorFind | CommandId::VimSearchForward | CommandId::VimSearchBackward
+    ) {
+        is_find_visible
+    } else {
+        should_focus_find_entry_on_isearch(was_visible, had_query, is_find_visible)
+    }
+}
+
+fn find_entry_activate_command(initial_direction: VimSearchDirection) -> CommandId {
+    match initial_direction {
+        VimSearchDirection::Forward => CommandId::EditorFindNext,
+        VimSearchDirection::Backward => CommandId::VimSearchNext,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowEmacsResolution {
+    None,
+    PrefixPending,
+    Dispatch(CommandId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowEmacsContext {
+    app_locked: bool,
+    has_visible_dialog: bool,
+    mode: KeymapMode,
+    editor_focused: bool,
+    entry_focused: bool,
+    ctrl_x_pending: bool,
+}
+
+fn resolve_window_emacs_command(
+    ctx: WindowEmacsContext,
+    code: typica_keymap::KeyCode,
+    mods: KeyModifiers,
+) -> WindowEmacsResolution {
+    if ctx.app_locked
+        || ctx.has_visible_dialog
+        || ctx.mode != KeymapMode::Emacs
+        || ctx.editor_focused
+    {
+        return WindowEmacsResolution::None;
+    }
+    if ctx.ctrl_x_pending {
+        if mods.ctrl && !mods.alt && !mods.meta && !mods.shift {
+            return match code {
+                typica_keymap::KeyCode::Char('f') | typica_keymap::KeyCode::Char('F') => {
+                    WindowEmacsResolution::Dispatch(CommandId::EmacsFindFile)
+                }
+                typica_keymap::KeyCode::Char('s') | typica_keymap::KeyCode::Char('S') => {
+                    WindowEmacsResolution::Dispatch(CommandId::EmacsSaveBuffer)
+                }
+                _ => WindowEmacsResolution::None,
+            };
+        }
+        return WindowEmacsResolution::None;
+    }
+    if mods.alt && !mods.ctrl && !mods.meta && !mods.shift {
+        return match code {
+            typica_keymap::KeyCode::Char('x') | typica_keymap::KeyCode::Char('X') => {
+                WindowEmacsResolution::Dispatch(CommandId::EmacsExecuteExtendedCommand)
+            }
+            _ => WindowEmacsResolution::None,
+        };
+    }
+    if mods.ctrl
+        && !mods.alt
+        && !mods.meta
+        && !mods.shift
+        && !ctx.entry_focused
+        && matches!(
+            code,
+            typica_keymap::KeyCode::Char('x') | typica_keymap::KeyCode::Char('X')
+        )
+    {
+        return WindowEmacsResolution::PrefixPending;
+    }
+    WindowEmacsResolution::None
 }
 
 fn resolve_window_emacs_isearch_command(
@@ -4083,18 +4172,38 @@ impl AppContext {
             return false;
         }
         match inv.command {
-            CommandId::NavCommandPalette | CommandId::NavQuickOpen => {
-                let parent = ctx.borrow().window.clone();
-                let ctx_weak = Rc::downgrade(ctx);
-                present_command_palette(&parent, move |selected| {
-                    if let Some(ctx_rc) = ctx_weak.upgrade() {
-                        match selected {
-                            PaletteSelection::Command(cmd) => Self::dispatch_command(&ctx_rc, cmd),
-                            PaletteSelection::GraphOpen => Self::open_knowledge_graph(&ctx_rc),
-                        }
+            CommandId::NavCommandPalette
+            | CommandId::NavQuickOpen
+            | CommandId::EmacsFindFile
+            | CommandId::EmacsExecuteExtendedCommand => {
+                let can_open = {
+                    let mut guard = ctx.borrow_mut();
+                    guard.workspace.dispatch_command_invocation(inv)
+                };
+                match can_open {
+                    Ok(true) => {
+                        let parent = ctx.borrow().window.clone();
+                        let ctx_weak = Rc::downgrade(ctx);
+                        present_command_palette(&parent, move |selected| {
+                            if let Some(ctx_rc) = ctx_weak.upgrade() {
+                                match selected {
+                                    PaletteSelection::Command(cmd) => {
+                                        Self::dispatch_command(&ctx_rc, cmd)
+                                    }
+                                    PaletteSelection::GraphOpen => {
+                                        Self::open_knowledge_graph(&ctx_rc)
+                                    }
+                                }
+                            }
+                        });
+                        true
                     }
-                });
-                true
+                    Ok(false) => false,
+                    Err(err) => {
+                        ctx.borrow().set_error_status(&err.to_string());
+                        true
+                    }
+                }
             }
             CommandId::AppSettings => {
                 Self::open_theme_studio(ctx);
@@ -4261,6 +4370,8 @@ impl AppContext {
                 }
             }
             CommandId::EditorFind
+            | CommandId::VimSearchForward
+            | CommandId::VimSearchBackward
             | CommandId::EmacsIsearchForward
             | CommandId::EmacsIsearchBackward => {
                 let (was_visible, had_query, res, focus_search, find_visible) = {
@@ -4275,11 +4386,12 @@ impl AppContext {
                 };
                 match res {
                     Ok(_) => {
-                        let focus_find_entry = if inv.command == CommandId::EditorFind {
-                            find_visible
-                        } else {
-                            should_focus_find_entry_on_isearch(was_visible, had_query, find_visible)
-                        };
+                        let focus_find_entry = should_focus_find_entry_for_command(
+                            inv.command,
+                            was_visible,
+                            had_query,
+                            find_visible,
+                        );
                         Self::sync_find_replace_ui(ctx, true, focus_find_entry);
                         if focus_search {
                             let search_entry = ctx.borrow().search_entry.clone();
@@ -4291,11 +4403,14 @@ impl AppContext {
                 }
                 true
             }
-            CommandId::EditorFindNext | CommandId::EditorFindPrev => {
+            CommandId::EditorFindNext
+            | CommandId::EditorFindPrev
+            | CommandId::VimSearchNext
+            | CommandId::VimSearchPrev => {
                 let (res, find_visible) = {
                     let mut guard = ctx.borrow_mut();
                     guard.sync_cursor_selection_from_active_buffer();
-                    let res = guard.workspace.dispatch_command(inv.command);
+                    let res = guard.workspace.dispatch_command_invocation(inv);
                     let find_visible = guard.workspace.layout().find_replace.visible;
                     (res, find_visible)
                 };
@@ -6445,148 +6560,171 @@ pub fn build_application() -> adw::Application {
         let window_key_ctrl = gtk4::EventControllerKey::new();
         {
             let ctx_ref = ctx.clone();
+            let emacs_ctrl_x_pending = Rc::new(Cell::new(false));
             window_key_ctrl.connect_key_pressed(move |_ctrl, key, _keycode, state| {
                 if ctx_ref.borrow().workspace.is_app_locked() {
+                    emacs_ctrl_x_pending.set(false);
                     return glib::Propagation::Proceed;
                 }
                 let mods = modifiers_from_gdk(state);
+                let keyval = key.into_glib();
+                let Some(ev) = typica_linux_core::translate_gdk_keyval(keyval, mods) else {
+                    return glib::Propagation::Proceed;
+                };
+                let was_ctrl_x_pending = emacs_ctrl_x_pending.replace(false);
                 if !mods.ctrl && !mods.alt && !mods.meta {
                     return glib::Propagation::Proceed;
                 }
-                let keyval = key.into_glib();
-                if let Some(ev) = typica_linux_core::translate_gdk_keyval(keyval, mods) {
-                    let (mode, editor_has_focus, has_visible_dialog) = {
-                        let guard = ctx_ref.borrow();
-                        (
-                            guard.key_controller.mode(),
-                            guard.editor_view.has_focus(),
-                            guard.window.visible_dialog().is_some(),
-                        )
-                    };
-                    if let Some(command) = resolve_window_emacs_isearch_command(
+                let (mode, editor_has_focus, entry_has_focus, has_visible_dialog) = {
+                    let guard = ctx_ref.borrow();
+                    (
+                        guard.key_controller.mode(),
+                        guard.editor_view.has_focus(),
+                        guard.search_entry.has_focus()
+                            || guard.title_entry.has_focus()
+                            || guard.find_entry.has_focus()
+                            || guard.replace_entry.has_focus(),
+                        guard.window.visible_dialog().is_some(),
+                    )
+                };
+                match resolve_window_emacs_command(
+                    WindowEmacsContext {
+                        app_locked: false,
+                        has_visible_dialog,
+                        mode,
+                        editor_focused: editor_has_focus,
+                        entry_focused: entry_has_focus,
+                        ctrl_x_pending: was_ctrl_x_pending,
+                    },
+                    ev.code,
+                    mods,
+                ) {
+                    WindowEmacsResolution::PrefixPending => {
+                        emacs_ctrl_x_pending.set(true);
+                        return glib::Propagation::Stop;
+                    }
+                    WindowEmacsResolution::Dispatch(command) => {
+                        AppContext::dispatch_command(&ctx_ref, command);
+                        return glib::Propagation::Stop;
+                    }
+                    WindowEmacsResolution::None => {}
+                }
+                if !was_ctrl_x_pending
+                    && let Some(command) = resolve_window_emacs_isearch_command(
                         false,
                         has_visible_dialog,
                         mode,
                         editor_has_focus,
                         ev.code,
                         mods,
-                    ) {
-                        AppContext::dispatch_command(&ctx_ref, command);
-                        return glib::Propagation::Stop;
-                    }
-                    let is_default_mode = mode == KeymapMode::Default;
-                    if ev.modifiers.ctrl && !ev.modifiers.alt && !ev.modifiers.meta {
-                        if !ev.modifiers.shift {
-                            match ev.code {
-                                typica_keymap::KeyCode::Char('k')
-                                | typica_keymap::KeyCode::Char('K') => {
-                                    AppContext::dispatch_command(
-                                        &ctx_ref,
-                                        CommandId::NavCommandPalette,
-                                    );
-                                    return glib::Propagation::Stop;
-                                }
-                                typica_keymap::KeyCode::Char('g')
-                                | typica_keymap::KeyCode::Char('G') => {
-                                    AppContext::open_knowledge_graph(&ctx_ref);
-                                    return glib::Propagation::Stop;
-                                }
-                                typica_keymap::KeyCode::Char('f')
-                                | typica_keymap::KeyCode::Char('F') => {
-                                    AppContext::dispatch_command(&ctx_ref, CommandId::EditorFind);
-                                    return glib::Propagation::Stop;
-                                }
-                                typica_keymap::KeyCode::Char('1') if is_default_mode => {
-                                    AppContext::dispatch_command(
-                                        &ctx_ref,
-                                        CommandId::NavFocusSidebar,
-                                    );
-                                    return glib::Propagation::Stop;
-                                }
-                                typica_keymap::KeyCode::Char('2') if is_default_mode => {
-                                    AppContext::dispatch_command(
-                                        &ctx_ref,
-                                        CommandId::NavFocusList,
-                                    );
-                                    return glib::Propagation::Stop;
-                                }
-                                typica_keymap::KeyCode::Char('3') if is_default_mode => {
-                                    AppContext::dispatch_command(
-                                        &ctx_ref,
-                                        CommandId::NavFocusEditor,
-                                    );
-                                    return glib::Propagation::Stop;
-                                }
-                                typica_keymap::KeyCode::Char('4') if is_default_mode => {
-                                    AppContext::dispatch_command(
-                                        &ctx_ref,
-                                        CommandId::NavFocusInspector,
-                                    );
-                                    return glib::Propagation::Stop;
-                                }
-                                typica_keymap::KeyCode::Char('w')
-                                | typica_keymap::KeyCode::Char('W')
-                                    if is_default_mode =>
-                                {
-                                    AppContext::dispatch_command(&ctx_ref, CommandId::NavCloseTab);
-                                    return glib::Propagation::Stop;
-                                }
-                                _ => {}
-                            }
-                            let editor_focused = {
-                                let guard = ctx_ref.borrow();
-                                guard.editor_view.has_focus()
-                                    || guard
-                                        .active_find_target()
-                                        .is_some_and(|(v, _, _)| v.has_focus())
-                            };
-                            if is_default_mode && editor_focused {
-                                let cmd = match ev.code {
-                                    typica_keymap::KeyCode::Char('b')
-                                    | typica_keymap::KeyCode::Char('B') => {
-                                        Some(CommandId::EditorToggleBold)
-                                    }
-                                    typica_keymap::KeyCode::Char('i')
-                                    | typica_keymap::KeyCode::Char('I') => {
-                                        Some(CommandId::EditorToggleItalic)
-                                    }
-                                    typica_keymap::KeyCode::Char('`') => {
-                                        Some(CommandId::EditorToggleCode)
-                                    }
-                                    typica_keymap::KeyCode::Char('l')
-                                    | typica_keymap::KeyCode::Char('L') => {
-                                        Some(CommandId::EditorInsertLink)
-                                    }
-                                    typica_keymap::KeyCode::Char(']') => {
-                                        Some(CommandId::EditorIndent)
-                                    }
-                                    typica_keymap::KeyCode::Char('[') => {
-                                        Some(CommandId::EditorOutdent)
-                                    }
-                                    _ => None,
-                                };
-                                if let Some(command) = cmd {
-                                    AppContext::dispatch_command(&ctx_ref, command);
-                                    return glib::Propagation::Stop;
-                                }
-                            }
-                        }
-                    } else if ev.modifiers.alt
-                        && !ev.modifiers.ctrl
-                        && !ev.modifiers.meta
-                        && !ev.modifiers.shift
-                    {
+                    )
+                {
+                    AppContext::dispatch_command(&ctx_ref, command);
+                    return glib::Propagation::Stop;
+                }
+                let is_default_mode = mode == KeymapMode::Default;
+                if ev.modifiers.ctrl && !ev.modifiers.alt && !ev.modifiers.meta {
+                    if !ev.modifiers.shift {
                         match ev.code {
-                            typica_keymap::KeyCode::Left => {
-                                AppContext::dispatch_command(&ctx_ref, CommandId::NavBack);
+                            typica_keymap::KeyCode::Char('k')
+                            | typica_keymap::KeyCode::Char('K') => {
+                                AppContext::dispatch_command(
+                                    &ctx_ref,
+                                    CommandId::NavCommandPalette,
+                                );
                                 return glib::Propagation::Stop;
                             }
-                            typica_keymap::KeyCode::Right => {
-                                AppContext::dispatch_command(&ctx_ref, CommandId::NavForward);
+                            typica_keymap::KeyCode::Char('g')
+                            | typica_keymap::KeyCode::Char('G') => {
+                                AppContext::open_knowledge_graph(&ctx_ref);
+                                return glib::Propagation::Stop;
+                            }
+                            typica_keymap::KeyCode::Char('f')
+                            | typica_keymap::KeyCode::Char('F') => {
+                                AppContext::dispatch_command(&ctx_ref, CommandId::EditorFind);
+                                return glib::Propagation::Stop;
+                            }
+                            typica_keymap::KeyCode::Char('1') if is_default_mode => {
+                                AppContext::dispatch_command(&ctx_ref, CommandId::NavFocusSidebar);
+                                return glib::Propagation::Stop;
+                            }
+                            typica_keymap::KeyCode::Char('2') if is_default_mode => {
+                                AppContext::dispatch_command(&ctx_ref, CommandId::NavFocusList);
+                                return glib::Propagation::Stop;
+                            }
+                            typica_keymap::KeyCode::Char('3') if is_default_mode => {
+                                AppContext::dispatch_command(&ctx_ref, CommandId::NavFocusEditor);
+                                return glib::Propagation::Stop;
+                            }
+                            typica_keymap::KeyCode::Char('4') if is_default_mode => {
+                                AppContext::dispatch_command(
+                                    &ctx_ref,
+                                    CommandId::NavFocusInspector,
+                                );
+                                return glib::Propagation::Stop;
+                            }
+                            typica_keymap::KeyCode::Char('w')
+                            | typica_keymap::KeyCode::Char('W')
+                                if is_default_mode =>
+                            {
+                                AppContext::dispatch_command(&ctx_ref, CommandId::NavCloseTab);
                                 return glib::Propagation::Stop;
                             }
                             _ => {}
                         }
+                        let editor_focused = {
+                            let guard = ctx_ref.borrow();
+                            guard.editor_view.has_focus()
+                                || guard
+                                    .active_find_target()
+                                    .is_some_and(|(v, _, _)| v.has_focus())
+                        };
+                        if is_default_mode && editor_focused {
+                            let cmd = match ev.code {
+                                typica_keymap::KeyCode::Char('b')
+                                | typica_keymap::KeyCode::Char('B') => {
+                                    Some(CommandId::EditorToggleBold)
+                                }
+                                typica_keymap::KeyCode::Char('i')
+                                | typica_keymap::KeyCode::Char('I') => {
+                                    Some(CommandId::EditorToggleItalic)
+                                }
+                                typica_keymap::KeyCode::Char('`') => {
+                                    Some(CommandId::EditorToggleCode)
+                                }
+                                typica_keymap::KeyCode::Char('l')
+                                | typica_keymap::KeyCode::Char('L') => {
+                                    Some(CommandId::EditorInsertLink)
+                                }
+                                typica_keymap::KeyCode::Char(']') => {
+                                    Some(CommandId::EditorIndent)
+                                }
+                                typica_keymap::KeyCode::Char('[') => {
+                                    Some(CommandId::EditorOutdent)
+                                }
+                                _ => None,
+                            };
+                            if let Some(command) = cmd {
+                                AppContext::dispatch_command(&ctx_ref, command);
+                                return glib::Propagation::Stop;
+                            }
+                        }
+                    }
+                } else if ev.modifiers.alt
+                    && !ev.modifiers.ctrl
+                    && !ev.modifiers.meta
+                    && !ev.modifiers.shift
+                {
+                    match ev.code {
+                        typica_keymap::KeyCode::Left => {
+                            AppContext::dispatch_command(&ctx_ref, CommandId::NavBack);
+                            return glib::Propagation::Stop;
+                        }
+                        typica_keymap::KeyCode::Right => {
+                            AppContext::dispatch_command(&ctx_ref, CommandId::NavForward);
+                            return glib::Propagation::Stop;
+                        }
+                        _ => {}
                     }
                 }
                 glib::Propagation::Proceed
@@ -6689,7 +6827,15 @@ pub fn build_application() -> adw::Application {
                 if ctx_ref.borrow().workspace.is_app_locked() {
                     return;
                 }
-                AppContext::dispatch_command(&ctx_ref, CommandId::EditorFindNext);
+                let cmd = find_entry_activate_command(
+                    ctx_ref
+                        .borrow()
+                        .workspace
+                        .layout()
+                        .find_replace
+                        .initial_direction,
+                );
+                AppContext::dispatch_command(&ctx_ref, cmd);
             });
         }
         {
@@ -7595,6 +7741,134 @@ mod tests {
         assert!(should_focus_find_entry_on_isearch(true, false, true));
         assert!(!should_focus_find_entry_on_isearch(true, true, true));
         assert!(!should_focus_find_entry_on_isearch(false, false, false));
+
+        assert!(should_focus_find_entry_for_command(
+            CommandId::VimSearchForward,
+            true,
+            true,
+            true
+        ));
+        assert!(should_focus_find_entry_for_command(
+            CommandId::VimSearchBackward,
+            true,
+            true,
+            true
+        ));
+        assert!(!should_focus_find_entry_for_command(
+            CommandId::VimSearchForward,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_focus_find_entry_for_command(
+            CommandId::EmacsIsearchForward,
+            true,
+            true,
+            true
+        ));
+        assert_eq!(
+            find_entry_activate_command(VimSearchDirection::Forward),
+            CommandId::EditorFindNext
+        );
+        assert_eq!(
+            find_entry_activate_command(VimSearchDirection::Backward),
+            CommandId::VimSearchNext
+        );
+
+        let alt = KeyModifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let base_emacs = WindowEmacsContext {
+            app_locked: false,
+            has_visible_dialog: false,
+            mode: KeymapMode::Emacs,
+            editor_focused: false,
+            entry_focused: false,
+            ctrl_x_pending: false,
+        };
+        assert_eq!(
+            resolve_window_emacs_command(
+                WindowEmacsContext {
+                    entry_focused: true,
+                    ..base_emacs
+                },
+                typica_keymap::KeyCode::Char('x'),
+                alt,
+            ),
+            WindowEmacsResolution::Dispatch(CommandId::EmacsExecuteExtendedCommand)
+        );
+        assert_eq!(
+            resolve_window_emacs_command(base_emacs, typica_keymap::KeyCode::Char('x'), ctrl),
+            WindowEmacsResolution::PrefixPending
+        );
+        assert_eq!(
+            resolve_window_emacs_command(
+                WindowEmacsContext {
+                    entry_focused: true,
+                    ..base_emacs
+                },
+                typica_keymap::KeyCode::Char('x'),
+                ctrl,
+            ),
+            WindowEmacsResolution::None
+        );
+        assert_eq!(
+            resolve_window_emacs_command(
+                WindowEmacsContext {
+                    ctrl_x_pending: true,
+                    ..base_emacs
+                },
+                typica_keymap::KeyCode::Char('f'),
+                ctrl,
+            ),
+            WindowEmacsResolution::Dispatch(CommandId::EmacsFindFile)
+        );
+        assert_eq!(
+            resolve_window_emacs_command(
+                WindowEmacsContext {
+                    ctrl_x_pending: true,
+                    ..base_emacs
+                },
+                typica_keymap::KeyCode::Char('s'),
+                ctrl,
+            ),
+            WindowEmacsResolution::Dispatch(CommandId::EmacsSaveBuffer)
+        );
+        assert_eq!(
+            resolve_window_emacs_command(
+                WindowEmacsContext {
+                    app_locked: true,
+                    ..base_emacs
+                },
+                typica_keymap::KeyCode::Char('x'),
+                alt,
+            ),
+            WindowEmacsResolution::None
+        );
+        assert_eq!(
+            resolve_window_emacs_command(
+                WindowEmacsContext {
+                    has_visible_dialog: true,
+                    ctrl_x_pending: true,
+                    ..base_emacs
+                },
+                typica_keymap::KeyCode::Char('f'),
+                ctrl,
+            ),
+            WindowEmacsResolution::None
+        );
+        assert_eq!(
+            resolve_window_emacs_command(
+                WindowEmacsContext {
+                    mode: KeymapMode::Vim,
+                    ..base_emacs
+                },
+                typica_keymap::KeyCode::Char('x'),
+                alt,
+            ),
+            WindowEmacsResolution::None
+        );
 
         assert_eq!(
             resolve_window_emacs_isearch_command(
