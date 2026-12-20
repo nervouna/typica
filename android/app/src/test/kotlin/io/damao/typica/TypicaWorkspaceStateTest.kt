@@ -1,11 +1,17 @@
 package io.damao.typica
 
 import io.damao.typica.data.TypicaRepository
+import io.damao.typica.editor.AndroidKeymapBridge
 import io.damao.typica.editor.EditorPendingEditApplier
+import io.damao.typica.editor.HardwareKeyInput
+import io.damao.typica.editor.TextBufferState
 import io.damao.typica.state.AdaptiveLayoutMode
+import io.damao.typica.state.CompactRoute
+import io.damao.typica.state.EditorFindDirection
 import io.damao.typica.state.EditorPresentationMode
 import io.damao.typica.state.TypicaWorkspaceState
 import io.damao.typica.state.WindowGeometry
+import io.damao.typica.ui.editor.KeymapInvocationDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -18,6 +24,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import uniffi.typica_ffi.FfiItemKind
+import uniffi.typica_ffi.FfiKeymapMode
 import java.io.File
 
 class TypicaWorkspaceStateTest {
@@ -873,6 +880,352 @@ class TypicaWorkspaceStateTest {
                 assertFalse(state.uiState.value.isEditorFindVisible)
                 assertFalse(state.uiState.value.isSearchFocused)
                 assertEquals(nonceOpenBackward, state.uiState.value.editorFindFocusNonce)
+            }
+        }
+    }
+
+    @Test
+    fun vimSearchCommandsAndEmacsFindFileTrackDirectionPromptCountAndGuards() {
+        val blobsDir = tempFolder.newFolder("blobs-vim-search-emacs-find").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            TypicaWorkspaceState(repo).use { state ->
+                state.bootstrapColdStart()
+
+                val expectedIds = listOf(
+                    "vim.search_forward",
+                    "vim.search_backward",
+                    "vim.search_next",
+                    "vim.search_prev",
+                    "emacs.find_file",
+                )
+                val catalogIds = state.uiState.value.commands.map { it.id }.toSet()
+                for (id in expectedIds) {
+                    assertTrue("Missing command $id", id in catalogIds)
+                    state.updateCommandPaletteQuery(id)
+                    assertTrue(
+                        "Command palette missing $id",
+                        state.filteredCommands().any { it.id == id },
+                    )
+                }
+                state.updateCommandPaletteQuery("")
+
+                assertEquals(EditorFindDirection.FORWARD, state.uiState.value.vimSearchDirection)
+                assertEquals(EditorFindDirection.FORWARD, state.uiState.value.editorFindPromptDirection)
+
+                state.dispatchCommand("emacs.find_file")
+                assertTrue(state.uiState.value.isSearchFocused)
+                val searchTokenAfterEmacsFind = state.uiState.value.searchFocusRequestToken
+                assertTrue(searchTokenAfterEmacsFind > 0L)
+
+                state.dispatchCommand("vim.search_backward")
+                assertEquals(EditorFindDirection.BACKWARD, state.uiState.value.vimSearchDirection)
+                assertEquals(EditorFindDirection.FORWARD, state.uiState.value.editorFindPromptDirection)
+                assertFalse(state.uiState.value.isEditorFindVisible)
+                assertTrue(state.uiState.value.isSearchFocused)
+                assertTrue(state.uiState.value.searchFocusRequestToken > searchTokenAfterEmacsFind)
+
+                state.dispatchCommand("vim.search_forward")
+                assertEquals(EditorFindDirection.FORWARD, state.uiState.value.vimSearchDirection)
+                assertFalse(state.uiState.value.isEditorFindVisible)
+                assertTrue(state.uiState.value.isSearchFocused)
+
+                state.dispatchCommand("vim.search_next")
+                assertFalse(state.uiState.value.isEditorFindVisible)
+                state.dispatchCommand("vim.search_prev")
+                assertFalse(state.uiState.value.isEditorFindVisible)
+
+                val sha = repo.registerLocalBlob("image/png", byteArrayOf(1, 2, 3), pinned = true)
+                val imageDetail = repo.createItemWithBlob(
+                    title = "Vim Search Diagram",
+                    content = "{\"caption\":\"alpha\"}",
+                    kind = FfiItemKind.IMAGE,
+                    blobSha256 = sha,
+                    mimeType = "image/png",
+                )
+                state.selectItem(imageDetail.item.id)
+                val tokenBeforeNonFindable = state.uiState.value.searchFocusRequestToken
+                state.dispatchCommand("vim.search_backward")
+                assertEquals(EditorFindDirection.BACKWARD, state.uiState.value.vimSearchDirection)
+                assertFalse(state.uiState.value.isEditorFindVisible)
+                assertTrue(state.uiState.value.isSearchFocused)
+                assertTrue(state.uiState.value.searchFocusRequestToken > tokenBeforeNonFindable)
+
+                state.dispatchCommand("vim.search_next")
+                assertFalse(state.uiState.value.isEditorFindVisible)
+                state.dispatchCommand("vim.search_prev")
+                assertFalse(state.uiState.value.isEditorFindVisible)
+
+                state.setupVault("correct horse battery staple")
+                val vaultFolder = state.createFolder("Vault", isVault = true)
+                requireNotNull(vaultFolder)
+                val secretNote = state.createNote(
+                    title = "Locked Vim Note",
+                    content = "alpha secret alpha",
+                    folderId = vaultFolder.id,
+                    encrypt = true,
+                )
+                requireNotNull(secretNote)
+
+                val note = state.createNote(
+                    title = "Vim Search Spec",
+                    content = "alpha beta alpha gamma alpha delta alpha",
+                )
+                requireNotNull(note)
+                state.selectItem(note.item.id)
+
+                state.updateWindowGeometry(WindowGeometry(widthDp = 412, heightDp = 915))
+                assertEquals(CompactRoute.EDITOR, state.uiState.value.compactRoute)
+                state.dispatchCommand("emacs.find_file")
+                assertEquals(CompactRoute.ITEM_LIST, state.uiState.value.compactRoute)
+                assertTrue(state.uiState.value.isSearchFocused)
+                assertFalse(state.uiState.value.editorDraft.isFocused)
+                state.updateWindowGeometry(WindowGeometry(widthDp = 1024, heightDp = 800))
+
+                state.updateEditorSelection(18, 18)
+                state.dispatchCommand("vim.search_backward")
+                assertTrue(state.uiState.value.isEditorFindVisible)
+                assertFalse(state.uiState.value.isEditorReplaceVisible)
+                assertEquals(EditorFindDirection.BACKWARD, state.uiState.value.vimSearchDirection)
+                assertEquals(EditorFindDirection.BACKWARD, state.uiState.value.editorFindPromptDirection)
+                val backwardNonce = state.uiState.value.editorFindFocusNonce
+                assertTrue(backwardNonce > 0L)
+
+                state.updateEditorFindQuery("alpha")
+                assertEquals(4, state.uiState.value.editorFindMatchCount)
+                assertEquals(1, state.uiState.value.editorFindActiveMatchIndex)
+                assertEquals(11, state.uiState.value.editorDraft.selectionStart)
+                assertEquals(16, state.uiState.value.editorDraft.selectionEnd)
+
+                assertTrue(state.submitEditorFind())
+                assertEquals(0, state.uiState.value.editorFindActiveMatchIndex)
+                assertEquals(0, state.uiState.value.editorDraft.selectionStart)
+                assertEquals(5, state.uiState.value.editorDraft.selectionEnd)
+
+                assertTrue(state.submitEditorFind())
+                assertEquals(3, state.uiState.value.editorFindActiveMatchIndex)
+                assertEquals(35, state.uiState.value.editorDraft.selectionStart)
+                assertEquals(40, state.uiState.value.editorDraft.selectionEnd)
+
+                state.dispatchCommand("vim.search_next")
+                assertEquals(2, state.uiState.value.editorFindActiveMatchIndex)
+                assertEquals(EditorFindDirection.BACKWARD, state.uiState.value.vimSearchDirection)
+
+                state.dispatchCommand("vim.search_prev")
+                assertEquals(3, state.uiState.value.editorFindActiveMatchIndex)
+                assertEquals(EditorFindDirection.BACKWARD, state.uiState.value.vimSearchDirection)
+
+                state.closeEditorFind()
+                assertFalse(state.uiState.value.isEditorFindVisible)
+                assertEquals(EditorFindDirection.FORWARD, state.uiState.value.editorFindPromptDirection)
+                assertEquals(EditorFindDirection.BACKWARD, state.uiState.value.vimSearchDirection)
+
+                state.updateEditorFindQuery("")
+                state.dispatchCommand("vim.search_next")
+                assertTrue(state.uiState.value.isEditorFindVisible)
+                assertEquals(EditorFindDirection.BACKWARD, state.uiState.value.editorFindPromptDirection)
+                assertEquals(EditorFindDirection.BACKWARD, state.uiState.value.vimSearchDirection)
+                state.updateEditorSelection(0, 0)
+                state.updateEditorFindQuery("alpha")
+                assertEquals(0, state.uiState.value.editorFindActiveMatchIndex)
+
+                state.updateEditorFindQuery("")
+                state.closeEditorFind()
+                state.dispatchCommand("vim.search_prev")
+                assertTrue(state.uiState.value.isEditorFindVisible)
+                assertEquals(EditorFindDirection.FORWARD, state.uiState.value.editorFindPromptDirection)
+                assertEquals(EditorFindDirection.BACKWARD, state.uiState.value.vimSearchDirection)
+                state.updateEditorSelection(2, 2)
+                state.updateEditorFindQuery("alpha")
+                assertEquals(1, state.uiState.value.editorFindActiveMatchIndex)
+                assertTrue(state.submitEditorFind())
+                assertEquals(2, state.uiState.value.editorFindActiveMatchIndex)
+
+                state.updateEditorSelection(2, 2)
+                state.dispatchCommand("vim.search_backward")
+                state.updateEditorFindQuery("bet")
+                state.closeEditorFind()
+                state.updateEditorSelection(0, 0)
+                state.dispatchCommand("vim.search_backward")
+                state.updateEditorFindQuery("alpha")
+                assertEquals(0, state.uiState.value.editorFindActiveMatchIndex)
+
+                val wrapNote = state.createNote(
+                    title = "Wrap Backward Note",
+                    content = "beta alpha gamma alpha",
+                )
+                requireNotNull(wrapNote)
+                state.selectItem(wrapNote.item.id)
+                state.updateEditorFindQuery("")
+                state.updateEditorSelection(0, 0)
+                state.dispatchCommand("vim.search_backward")
+                state.updateEditorFindQuery("alpha")
+                assertEquals(1, state.uiState.value.editorFindActiveMatchIndex)
+                assertEquals(17, state.uiState.value.editorDraft.selectionStart)
+                assertEquals(22, state.uiState.value.editorDraft.selectionEnd)
+
+                state.selectItem(note.item.id)
+                state.updateEditorFindQuery("")
+                state.closeEditorFind()
+                state.dispatchCommand("vim.search_forward")
+                assertEquals(EditorFindDirection.FORWARD, state.uiState.value.vimSearchDirection)
+                assertEquals(EditorFindDirection.FORWARD, state.uiState.value.editorFindPromptDirection)
+
+                state.updateEditorFindQuery("")
+                state.closeEditorFind()
+                state.updateEditorSelection(18, 18)
+                state.dispatchCommand("vim.search_prev")
+                assertTrue(state.uiState.value.isEditorFindVisible)
+                assertEquals(EditorFindDirection.FORWARD, state.uiState.value.vimSearchDirection)
+                assertEquals(EditorFindDirection.BACKWARD, state.uiState.value.editorFindPromptDirection)
+                state.updateEditorFindQuery("alpha")
+                assertEquals(1, state.uiState.value.editorFindActiveMatchIndex)
+                assertEquals(11, state.uiState.value.editorDraft.selectionStart)
+                assertEquals(16, state.uiState.value.editorDraft.selectionEnd)
+                assertTrue(state.submitEditorFind())
+                assertEquals(0, state.uiState.value.editorFindActiveMatchIndex)
+                assertEquals(EditorFindDirection.FORWARD, state.uiState.value.vimSearchDirection)
+
+                state.dispatchCommand("vim.search_next")
+                assertEquals(1, state.uiState.value.editorFindActiveMatchIndex)
+
+                state.dispatchCommand("vim.search_backward")
+                assertEquals(EditorFindDirection.BACKWARD, state.uiState.value.editorFindPromptDirection)
+                state.dispatchCommand("editor.find")
+                assertEquals(EditorFindDirection.FORWARD, state.uiState.value.editorFindPromptDirection)
+
+                state.dispatchCommand("vim.search_backward")
+                assertEquals(EditorFindDirection.BACKWARD, state.uiState.value.editorFindPromptDirection)
+                state.dispatchCommand("emacs.isearch_forward")
+                assertEquals(EditorFindDirection.FORWARD, state.uiState.value.editorFindPromptDirection)
+
+                state.dispatchCommand("vim.search_backward")
+                assertEquals(EditorFindDirection.BACKWARD, state.uiState.value.editorFindPromptDirection)
+                state.dispatchCommand("emacs.isearch_backward")
+                assertEquals(EditorFindDirection.FORWARD, state.uiState.value.editorFindPromptDirection)
+
+                state.dispatchCommand("vim.search_backward")
+                assertEquals(EditorFindDirection.BACKWARD, state.uiState.value.editorFindPromptDirection)
+                state.dispatchCommand("vim.search_forward")
+                assertEquals(EditorFindDirection.FORWARD, state.uiState.value.editorFindPromptDirection)
+
+                state.dispatchCommand("vim.search_forward")
+                state.updateEditorSelection(0, 0)
+                state.updateEditorFindQuery("alpha")
+                assertEquals(0, state.uiState.value.editorFindActiveMatchIndex)
+
+                val bridge = AndroidKeymapBridge(FfiKeymapMode.VIM)
+                try {
+                    fun sendVimKey(input: HardwareKeyInput) {
+                        val res = bridge.processKey(input, hasActiveComposition = false)
+                        val currentDraft = state.uiState.value.editorDraft
+                        KeymapInvocationDispatcher.dispatch(
+                            initialState = TextBufferState(
+                                text = currentDraft.content,
+                                cursor = currentDraft.selectionStart,
+                                selectionEnd = currentDraft.selectionEnd,
+                            ),
+                            result = res,
+                            onExecuteCommand = state::dispatchCommand,
+                        )
+                    }
+
+                    sendVimKey(HardwareKeyInput("2"))
+                    sendVimKey(HardwareKeyInput("n"))
+                    assertEquals(2, state.uiState.value.editorFindActiveMatchIndex)
+
+                    sendVimKey(HardwareKeyInput("2"))
+                    sendVimKey(HardwareKeyInput("N", shift = true))
+                    assertEquals(0, state.uiState.value.editorFindActiveMatchIndex)
+
+                    sendVimKey(HardwareKeyInput("?"))
+                    assertEquals(EditorFindDirection.BACKWARD, state.uiState.value.vimSearchDirection)
+                    sendVimKey(HardwareKeyInput("2"))
+                    sendVimKey(HardwareKeyInput("n"))
+                    assertEquals(2, state.uiState.value.editorFindActiveMatchIndex)
+
+                    sendVimKey(HardwareKeyInput("2"))
+                    sendVimKey(HardwareKeyInput("N", shift = true))
+                    assertEquals(0, state.uiState.value.editorFindActiveMatchIndex)
+
+                    sendVimKey(HardwareKeyInput("/"))
+                    assertEquals(EditorFindDirection.FORWARD, state.uiState.value.vimSearchDirection)
+                    state.updateEditorSelection(0, 0)
+                    state.updateEditorFindQuery("alpha")
+                    assertEquals(0, state.uiState.value.editorFindActiveMatchIndex)
+                    assertEquals(0, state.uiState.value.editorDraft.selectionStart)
+                    assertEquals(5, state.uiState.value.editorDraft.selectionEnd)
+
+                    state.closeEditorFind()
+                    assertNull(state.uiState.value.editorFindActiveMatchIndex)
+                    sendVimKey(HardwareKeyInput("n"))
+                    assertEquals(1, state.uiState.value.editorFindActiveMatchIndex)
+                    assertEquals(11, state.uiState.value.editorDraft.selectionStart)
+                    assertEquals(16, state.uiState.value.editorDraft.selectionEnd)
+
+                    state.closeEditorFind()
+                    assertNull(state.uiState.value.editorFindActiveMatchIndex)
+                    sendVimKey(HardwareKeyInput("2"))
+                    sendVimKey(HardwareKeyInput("n"))
+                    assertEquals(3, state.uiState.value.editorFindActiveMatchIndex)
+                    assertEquals(35, state.uiState.value.editorDraft.selectionStart)
+                    assertEquals(40, state.uiState.value.editorDraft.selectionEnd)
+
+                    state.closeEditorFind()
+                    assertNull(state.uiState.value.editorFindActiveMatchIndex)
+                    sendVimKey(HardwareKeyInput("N", shift = true))
+                    assertEquals(2, state.uiState.value.editorFindActiveMatchIndex)
+                    assertEquals(23, state.uiState.value.editorDraft.selectionStart)
+                    assertEquals(28, state.uiState.value.editorDraft.selectionEnd)
+
+                    sendVimKey(HardwareKeyInput("?"))
+                    assertEquals(EditorFindDirection.BACKWARD, state.uiState.value.vimSearchDirection)
+                    state.closeEditorFind()
+                    assertNull(state.uiState.value.editorFindActiveMatchIndex)
+                    sendVimKey(HardwareKeyInput("n"))
+                    assertEquals(1, state.uiState.value.editorFindActiveMatchIndex)
+                    assertEquals(11, state.uiState.value.editorDraft.selectionStart)
+                    assertEquals(16, state.uiState.value.editorDraft.selectionEnd)
+
+                    state.closeEditorFind()
+                    assertNull(state.uiState.value.editorFindActiveMatchIndex)
+                    sendVimKey(HardwareKeyInput("N", shift = true))
+                    assertEquals(2, state.uiState.value.editorFindActiveMatchIndex)
+                    assertEquals(23, state.uiState.value.editorDraft.selectionStart)
+                    assertEquals(28, state.uiState.value.editorDraft.selectionEnd)
+                } finally {
+                    bridge.close()
+                }
+
+                state.closeEditorFind()
+                state.selectItem(secretNote.item.id)
+                state.dispatchCommand("app.lock_vault")
+                assertTrue(state.uiState.value.editorDraft.isLocked)
+                val tokenVaultLocked = state.uiState.value.searchFocusRequestToken
+                state.dispatchCommand("vim.search_next")
+                assertFalse(state.uiState.value.isEditorFindVisible)
+                assertEquals(tokenVaultLocked, state.uiState.value.searchFocusRequestToken)
+                state.dispatchCommand("vim.search_prev")
+                assertFalse(state.uiState.value.isEditorFindVisible)
+                assertEquals(tokenVaultLocked, state.uiState.value.searchFocusRequestToken)
+                state.dispatchCommand("vim.search_forward")
+                assertFalse(state.uiState.value.isEditorFindVisible)
+                assertTrue(state.uiState.value.isSearchFocused)
+                assertTrue(state.uiState.value.searchFocusRequestToken > tokenVaultLocked)
+
+                state.selectItem(note.item.id)
+                state.setLocalPin("4321")
+                state.lockApp()
+                val tokenLocked = state.uiState.value.searchFocusRequestToken
+                val nonceLocked = state.uiState.value.editorFindFocusNonce
+                val dirBeforeLock = state.uiState.value.vimSearchDirection
+                for (cmd in expectedIds) {
+                    state.dispatchCommand(cmd)
+                }
+                assertFalse(state.uiState.value.isEditorFindVisible)
+                assertFalse(state.uiState.value.isSearchFocused)
+                assertEquals(tokenLocked, state.uiState.value.searchFocusRequestToken)
+                assertEquals(nonceLocked, state.uiState.value.editorFindFocusNonce)
+                assertEquals(dirBeforeLock, state.uiState.value.vimSearchDirection)
             }
         }
     }
