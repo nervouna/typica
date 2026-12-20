@@ -76,6 +76,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.isShiftPressed
@@ -1351,6 +1352,40 @@ private fun SecondarySplitPanePreview(
     }
 }
 
+internal fun hasPresentedWorkspaceModal(state: WorkspaceUiState): Boolean =
+    state.isCommandPaletteVisible ||
+        state.isThemeStudioVisible ||
+        state.isConfigSheetVisible ||
+        state.isAuthVisible ||
+        state.isShareSheetVisible ||
+        state.isExportSheetVisible
+
+internal fun resolveEmacsIsearchShortcutCommand(
+    key: Key,
+    isKeyDown: Boolean,
+    isCtrlPressed: Boolean,
+    isAltPressed: Boolean,
+    isShiftPressed: Boolean,
+    isMetaPressed: Boolean,
+    state: WorkspaceUiState,
+): String? {
+    if (!isKeyDown ||
+        state.keymapMode != FfiKeymapMode.EMACS ||
+        state.isAppLocked ||
+        hasPresentedWorkspaceModal(state)
+    ) {
+        return null
+    }
+    if (!isCtrlPressed || isAltPressed || isShiftPressed || isMetaPressed) {
+        return null
+    }
+    return when (key) {
+        Key.S -> "emacs.isearch_forward"
+        Key.R -> "emacs.isearch_backward"
+        else -> null
+    }
+}
+
 internal fun handleWorkspaceShortcutKey(
     key: Key,
     isKeyDown: Boolean,
@@ -1358,9 +1393,24 @@ internal fun handleWorkspaceShortcutKey(
     workspaceState: TypicaWorkspaceState,
     isShiftPressed: Boolean = false,
     isMetaPressed: Boolean = false,
+    isCtrlPressed: Boolean = false,
+    isAltPressed: Boolean = false,
 ): Boolean {
     if (!isKeyDown || !isShortcutModifierPressed || workspaceState.uiState.value.isAppLocked) {
         return false
+    }
+    val emacsIsearchCommand = resolveEmacsIsearchShortcutCommand(
+        key = key,
+        isKeyDown = isKeyDown,
+        isCtrlPressed = isCtrlPressed,
+        isAltPressed = isAltPressed,
+        isShiftPressed = isShiftPressed,
+        isMetaPressed = isMetaPressed,
+        state = workspaceState.uiState.value,
+    )
+    if (emacsIsearchCommand != null) {
+        workspaceState.dispatchCommand(emacsIsearchCommand)
+        return true
     }
     return when (key) {
         Key.K -> {
@@ -1401,6 +1451,8 @@ internal fun handleWorkspaceShortcutKeyEvent(
     workspaceState = workspaceState,
     isShiftPressed = keyEvent.isShiftPressed,
     isMetaPressed = keyEvent.isMetaPressed,
+    isCtrlPressed = keyEvent.isCtrlPressed,
+    isAltPressed = keyEvent.isAltPressed,
 )
 
 enum class InspectorPresentationMode {

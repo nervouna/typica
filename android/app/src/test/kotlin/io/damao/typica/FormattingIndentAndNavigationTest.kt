@@ -14,6 +14,7 @@ import io.damao.typica.state.WindowGeometry
 import io.damao.typica.state.WorkspacePaneFocus
 import io.damao.typica.ui.InspectorPresentationMode
 import io.damao.typica.ui.editor.KeymapInvocationDispatcher
+import io.damao.typica.ui.handleEditorFindBarEmacsIsearchKey
 import io.damao.typica.ui.handleWorkspaceShortcutKey
 import io.damao.typica.ui.resolveInspectorPresentation
 import org.junit.Assert.assertEquals
@@ -803,6 +804,216 @@ class FormattingIndentAndNavigationTest {
                 assertTrue(state.uiState.value.isSearchFocused)
                 assertFalse(state.uiState.value.isEditorFindVisible)
                 assertTrue(state.uiState.value.searchFocusRequestToken > token3)
+            }
+        }
+    }
+
+    @Test
+    fun emacsIsearchShortcutRoutingHandlesFindBarWorkspaceAndModalAndLockGuards() {
+        val blobsDir = tempFolder.newFolder("blobs-emacs-routing").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            TypicaWorkspaceState(repo).use { state ->
+                state.bootstrapColdStart()
+                val note = state.createNote(
+                    title = "Shortcut Isearch",
+                    content = "one two one three one",
+                )
+                requireNotNull(note)
+                state.selectItem(note.item.id)
+
+                assertFalse(
+                    handleWorkspaceShortcutKey(
+                        key = Key.S,
+                        isKeyDown = true,
+                        isShortcutModifierPressed = true,
+                        workspaceState = state,
+                        isCtrlPressed = true,
+                    ),
+                )
+                assertFalse(state.uiState.value.isEditorFindVisible)
+
+                state.setKeymapMode(FfiKeymapMode.VIM)
+                assertFalse(
+                    handleWorkspaceShortcutKey(
+                        key = Key.R,
+                        isKeyDown = true,
+                        isShortcutModifierPressed = true,
+                        workspaceState = state,
+                        isCtrlPressed = true,
+                    ),
+                )
+                assertFalse(state.uiState.value.isEditorFindVisible)
+
+                state.setKeymapMode(FfiKeymapMode.EMACS)
+
+                assertFalse(
+                    handleWorkspaceShortcutKey(
+                        key = Key.S,
+                        isKeyDown = false,
+                        isShortcutModifierPressed = true,
+                        workspaceState = state,
+                        isCtrlPressed = true,
+                    ),
+                )
+                assertFalse(
+                    handleWorkspaceShortcutKey(
+                        key = Key.S,
+                        isKeyDown = true,
+                        isShortcutModifierPressed = true,
+                        workspaceState = state,
+                        isMetaPressed = true,
+                        isCtrlPressed = false,
+                    ),
+                )
+                assertFalse(
+                    handleWorkspaceShortcutKey(
+                        key = Key.S,
+                        isKeyDown = true,
+                        isShortcutModifierPressed = true,
+                        workspaceState = state,
+                        isCtrlPressed = true,
+                        isShiftPressed = true,
+                    ),
+                )
+                assertFalse(
+                    handleWorkspaceShortcutKey(
+                        key = Key.S,
+                        isKeyDown = true,
+                        isShortcutModifierPressed = true,
+                        workspaceState = state,
+                        isCtrlPressed = true,
+                        isAltPressed = true,
+                    ),
+                )
+                assertFalse(state.uiState.value.isEditorFindVisible)
+
+                state.openCommandPalette()
+                assertFalse(
+                    handleWorkspaceShortcutKey(
+                        key = Key.S,
+                        isKeyDown = true,
+                        isShortcutModifierPressed = true,
+                        workspaceState = state,
+                        isCtrlPressed = true,
+                    ),
+                )
+                assertFalse(state.uiState.value.isEditorFindVisible)
+                state.closeCommandPalette()
+
+                assertTrue(
+                    handleWorkspaceShortcutKey(
+                        key = Key.S,
+                        isKeyDown = true,
+                        isShortcutModifierPressed = true,
+                        workspaceState = state,
+                        isCtrlPressed = true,
+                    ),
+                )
+                assertTrue(state.uiState.value.isEditorFindVisible)
+                assertFalse(state.uiState.value.isEditorReplaceVisible)
+                val openedNonce = state.uiState.value.editorFindFocusNonce
+                assertTrue(openedNonce > 0L)
+
+                state.updateEditorFindQuery("one")
+                assertEquals(3, state.uiState.value.editorFindMatchCount)
+                assertEquals(0, state.uiState.value.editorFindActiveMatchIndex)
+
+                assertTrue(
+                    handleEditorFindBarEmacsIsearchKey(
+                        key = Key.S,
+                        isKeyDown = true,
+                        isCtrlPressed = true,
+                        isAltPressed = false,
+                        isShiftPressed = false,
+                        isMetaPressed = false,
+                        state = state.uiState.value,
+                        onExecuteCommand = state::dispatchCommand,
+                    ),
+                )
+                assertEquals(1, state.uiState.value.editorFindActiveMatchIndex)
+                assertEquals(openedNonce, state.uiState.value.editorFindFocusNonce)
+
+                assertTrue(
+                    handleEditorFindBarEmacsIsearchKey(
+                        key = Key.S,
+                        isKeyDown = true,
+                        isCtrlPressed = true,
+                        isAltPressed = false,
+                        isShiftPressed = false,
+                        isMetaPressed = false,
+                        state = state.uiState.value,
+                        onExecuteCommand = state::dispatchCommand,
+                    ),
+                )
+                assertEquals(2, state.uiState.value.editorFindActiveMatchIndex)
+
+                assertTrue(
+                    handleEditorFindBarEmacsIsearchKey(
+                        key = Key.R,
+                        isKeyDown = true,
+                        isCtrlPressed = true,
+                        isAltPressed = false,
+                        isShiftPressed = false,
+                        isMetaPressed = false,
+                        state = state.uiState.value,
+                        onExecuteCommand = state::dispatchCommand,
+                    ),
+                )
+                assertEquals(1, state.uiState.value.editorFindActiveMatchIndex)
+
+                assertFalse(
+                    handleEditorFindBarEmacsIsearchKey(
+                        key = Key.S,
+                        isKeyDown = true,
+                        isCtrlPressed = true,
+                        isAltPressed = false,
+                        isShiftPressed = false,
+                        isMetaPressed = false,
+                        state = state.uiState.value,
+                        hasLocalModalOpen = true,
+                        onExecuteCommand = state::dispatchCommand,
+                    ),
+                )
+                assertEquals(1, state.uiState.value.editorFindActiveMatchIndex)
+
+                state.openAuthSheet()
+                assertFalse(
+                    handleEditorFindBarEmacsIsearchKey(
+                        key = Key.S,
+                        isKeyDown = true,
+                        isCtrlPressed = true,
+                        isAltPressed = false,
+                        isShiftPressed = false,
+                        isMetaPressed = false,
+                        state = state.uiState.value,
+                        onExecuteCommand = state::dispatchCommand,
+                    ),
+                )
+                state.closeAuthSheet()
+
+                state.setLocalPin("1234")
+                state.lockApp()
+                assertFalse(
+                    handleWorkspaceShortcutKey(
+                        key = Key.S,
+                        isKeyDown = true,
+                        isShortcutModifierPressed = true,
+                        workspaceState = state,
+                        isCtrlPressed = true,
+                    ),
+                )
+                assertFalse(
+                    handleEditorFindBarEmacsIsearchKey(
+                        key = Key.R,
+                        isKeyDown = true,
+                        isCtrlPressed = true,
+                        isAltPressed = false,
+                        isShiftPressed = false,
+                        isMetaPressed = false,
+                        state = state.uiState.value,
+                        onExecuteCommand = state::dispatchCommand,
+                    ),
+                )
             }
         }
     }
