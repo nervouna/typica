@@ -3,7 +3,8 @@ use tempfile::TempDir;
 use typica_keymap::{CommandId, CommandInvocation, KeyCode, KeyEvent, KeymapMode, Modifiers};
 use typica_linux_core::{
     InMemoryKeyring, KeyController, LinuxCoreError, LinuxItemCreate, LinuxItemPatch,
-    LinuxWorkspaceState, SecretKeyring, SplitOrientation, lookup_command, rank_commands,
+    LinuxWorkspaceState, SearchMode, SecretKeyring, SplitOrientation, lookup_command,
+    rank_commands,
 };
 use typica_model::ItemKind;
 
@@ -565,5 +566,74 @@ fn emacs_split_commands_manage_panes_discovery_pruning_and_all_guards() {
             ws.dispatch_command(cmd),
             Err(LinuxCoreError::Auth(_))
         ));
+    }
+}
+
+#[test]
+fn split_commands_commit_dirty_title_and_invalidate_search_when_active_item_unchanged() {
+    let (_dir, mut ws) = make_workspace();
+    let item_id = create_markdown(&mut ws, "Alpha Old Title", "split_old_token body", false);
+    ws.select_item(Some(&item_id)).expect("select item");
+
+    for (cmd, next_title, next_token) in [
+        (
+            CommandId::EmacsSplitWindowBelow,
+            "Alpha Below Title",
+            "split_below_token",
+        ),
+        (
+            CommandId::EmacsOtherWindow,
+            "Alpha Other Title",
+            "split_other_token",
+        ),
+        (
+            CommandId::EmacsSplitWindowRight,
+            "Alpha Right Title",
+            "split_right_token",
+        ),
+        (
+            CommandId::EmacsDeleteOtherWindows,
+            "Alpha Single Title",
+            "split_single_token",
+        ),
+    ] {
+        let search_before = ws
+            .search_with_mode("Alpha", SearchMode::Local, None, None, 20, 0)
+            .expect("search before split");
+        assert_eq!(search_before.hits.len(), 1);
+        assert!(
+            ws.search_state()
+                .matches_active_results("Alpha", None, None)
+        );
+
+        let prev_rev = ws.layout().draft.base_revision.expect("base revision");
+        ws.layout_mut().draft.title_draft = next_title.to_string();
+        ws.layout_mut().draft.content_draft = format!("{next_token} body");
+        assert!(ws.layout().draft.is_dirty());
+
+        assert!(ws.dispatch_command(cmd).expect("split command succeeds"));
+        assert_eq!(
+            ws.layout().draft.selected_item_id.as_deref(),
+            Some(item_id.as_str())
+        );
+        assert!(!ws.layout().draft.is_dirty());
+        assert_eq!(ws.layout().draft.base_revision, Some(prev_rev + 1));
+
+        let item_row = ws
+            .items()
+            .iter()
+            .find(|row| row.id == item_id)
+            .expect("item row");
+        assert_eq!(item_row.title, next_title);
+        assert_eq!(item_row.revision, prev_rev + 1);
+        assert!(
+            !ws.search_state()
+                .matches_active_results("Alpha", None, None)
+        );
+
+        let token_hits = ws
+            .search_with_mode(next_token, SearchMode::Local, None, None, 20, 0)
+            .expect("search new token");
+        assert_eq!(token_hits.hits.len(), 1);
     }
 }

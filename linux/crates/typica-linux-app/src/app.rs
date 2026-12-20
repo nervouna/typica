@@ -498,6 +498,64 @@ fn should_sync_editor_after_tab_change(
     previous_selected_id != current_selected_id
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SplitCommandSnapshot {
+    selected_item_id: Option<String>,
+    is_dirty: bool,
+    base_revision: Option<u64>,
+    active_split_pane: usize,
+    split_orientation: SplitOrientation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SplitCommandUiRefresh {
+    sync_editor: bool,
+    refresh_saved_item: bool,
+    sync_split_panes: bool,
+    focus_active_pane: bool,
+}
+
+fn did_command_commit_dirty_draft(
+    previous_dirty: bool,
+    previous_base_revision: Option<u64>,
+    current_dirty: bool,
+    current_base_revision: Option<u64>,
+) -> bool {
+    previous_dirty && (!current_dirty || previous_base_revision != current_base_revision)
+}
+
+fn plan_split_command_ui_refresh(
+    command: CommandId,
+    command_changed: bool,
+    before: &SplitCommandSnapshot,
+    after: &SplitCommandSnapshot,
+) -> SplitCommandUiRefresh {
+    let active_changed = should_sync_editor_after_tab_change(
+        before.selected_item_id.as_deref(),
+        after.selected_item_id.as_deref(),
+    );
+    let draft_committed = did_command_commit_dirty_draft(
+        before.is_dirty,
+        before.base_revision,
+        after.is_dirty,
+        after.base_revision,
+    );
+    let pane_changed = before.active_split_pane != after.active_split_pane;
+    let split_changed = before.split_orientation != after.split_orientation;
+    let sync_editor = command_changed && active_changed;
+    SplitCommandUiRefresh {
+        sync_editor,
+        refresh_saved_item: sync_editor || draft_committed,
+        sync_split_panes: !sync_editor && (command_changed || split_changed),
+        focus_active_pane: command_changed
+            && (pane_changed
+                || matches!(
+                    command,
+                    CommandId::EmacsOtherWindow | CommandId::EmacsDeleteOtherWindows
+                )),
+    }
+}
+
 fn resolve_window_capture_command(
     app_locked: bool,
     has_visible_dialog: bool,
@@ -4378,49 +4436,68 @@ impl AppContext {
             | CommandId::EmacsSplitWindowRight
             | CommandId::EmacsDeleteOtherWindows
             | CommandId::EmacsOtherWindow => {
-                let (res, active_changed, pane_changed) = {
+                let refresh = {
                     let mut guard = ctx.borrow_mut();
-                    let prev_selected_id = guard.workspace.layout().draft.selected_item_id.clone();
-                    let prev_active_pane = guard.workspace.layout().active_split_pane;
+                    let before = {
+                        let layout = guard.workspace.layout();
+                        SplitCommandSnapshot {
+                            selected_item_id: layout.draft.selected_item_id.clone(),
+                            is_dirty: layout.draft.is_dirty(),
+                            base_revision: layout.draft.base_revision,
+                            active_split_pane: layout.active_split_pane,
+                            split_orientation: layout.split_orientation,
+                        }
+                    };
                     let res = guard.workspace.dispatch_command_invocation(inv);
-                    let next_selected_id = guard.workspace.layout().draft.selected_item_id.clone();
-                    let next_active_pane = guard.workspace.layout().active_split_pane;
-                    let active_changed = should_sync_editor_after_tab_change(
-                        prev_selected_id.as_deref(),
-                        next_selected_id.as_deref(),
+                    let after = {
+                        let layout = guard.workspace.layout();
+                        SplitCommandSnapshot {
+                            selected_item_id: layout.draft.selected_item_id.clone(),
+                            is_dirty: layout.draft.is_dirty(),
+                            base_revision: layout.draft.base_revision,
+                            active_split_pane: layout.active_split_pane,
+                            split_orientation: layout.split_orientation,
+                        }
+                    };
+                    let refresh = plan_split_command_ui_refresh(
+                        inv.command,
+                        matches!(res, Ok(true)),
+                        &before,
+                        &after,
                     );
-                    let pane_changed = prev_active_pane != next_active_pane;
                     match &res {
                         Ok(_) => {
                             guard.clear_status();
-                            if active_changed {
+                            if refresh.refresh_saved_item {
                                 guard.refresh_item_list(None);
+                                if !refresh.sync_editor {
+                                    guard.refresh_inspector();
+                                    guard.update_security_badge();
+                                    guard.sync_nav_and_tabs_ui();
+                                }
                             }
                         }
                         Err(err) => {
                             guard.set_error_status(&format!("Split pane command failed: {err}"));
+                            if refresh.refresh_saved_item {
+                                guard.refresh_item_list(None);
+                                guard.sync_nav_and_tabs_ui();
+                            }
                             guard.refresh_inspector();
                         }
                     }
-                    (res, active_changed, pane_changed)
+                    refresh
                 };
-                if matches!(res, Ok(true)) {
-                    if active_changed {
-                        if ctx.borrow().should_rerun_active_search() {
-                            Self::trigger_search(ctx);
-                        }
-                        Self::sync_editor_from_draft(ctx);
-                    } else {
-                        Self::sync_split_panes_ui(ctx);
-                    }
-                    if pane_changed
-                        || matches!(
-                            inv.command,
-                            CommandId::EmacsOtherWindow | CommandId::EmacsDeleteOtherWindows
-                        )
-                    {
-                        Self::focus_active_split_editor(ctx);
-                    }
+                if refresh.refresh_saved_item && ctx.borrow().should_rerun_active_search() {
+                    Self::trigger_search(ctx);
+                }
+                if refresh.sync_editor {
+                    Self::sync_editor_from_draft(ctx);
+                } else if refresh.sync_split_panes {
+                    Self::sync_split_panes_ui(ctx);
+                }
+                if refresh.focus_active_pane {
+                    Self::focus_active_split_editor(ctx);
                 }
                 true
             }
@@ -7493,6 +7570,170 @@ mod tests {
         assert_eq!(
             format_secondary_pane_body(None),
             ("Select an item to view in this pane.".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn split_command_ui_refresh_updates_saved_item_ui_when_active_item_unchanged() {
+        assert!(!did_command_commit_dirty_draft(
+            false,
+            Some(1),
+            false,
+            Some(1)
+        ));
+        assert!(!did_command_commit_dirty_draft(
+            true,
+            Some(1),
+            true,
+            Some(1)
+        ));
+        assert!(did_command_commit_dirty_draft(
+            true,
+            Some(1),
+            false,
+            Some(2)
+        ));
+        assert!(did_command_commit_dirty_draft(
+            true,
+            Some(1),
+            false,
+            Some(1)
+        ));
+        assert!(did_command_commit_dirty_draft(true, Some(1), true, Some(2)));
+
+        let dirty_before = SplitCommandSnapshot {
+            selected_item_id: Some("item-a".to_string()),
+            is_dirty: true,
+            base_revision: Some(1),
+            active_split_pane: 0,
+            split_orientation: SplitOrientation::None,
+        };
+        let saved_same_item_split = SplitCommandSnapshot {
+            selected_item_id: Some("item-a".to_string()),
+            is_dirty: false,
+            base_revision: Some(2),
+            active_split_pane: 0,
+            split_orientation: SplitOrientation::Vertical,
+        };
+        assert_eq!(
+            plan_split_command_ui_refresh(
+                CommandId::EmacsSplitWindowBelow,
+                true,
+                &dirty_before,
+                &saved_same_item_split,
+            ),
+            SplitCommandUiRefresh {
+                sync_editor: false,
+                refresh_saved_item: true,
+                sync_split_panes: true,
+                focus_active_pane: false,
+            }
+        );
+
+        let saved_same_item_other_pane = SplitCommandSnapshot {
+            selected_item_id: Some("item-a".to_string()),
+            is_dirty: false,
+            base_revision: Some(2),
+            active_split_pane: 1,
+            split_orientation: SplitOrientation::Horizontal,
+        };
+        assert_eq!(
+            plan_split_command_ui_refresh(
+                CommandId::EmacsOtherWindow,
+                true,
+                &SplitCommandSnapshot {
+                    split_orientation: SplitOrientation::Horizontal,
+                    ..dirty_before.clone()
+                },
+                &saved_same_item_other_pane,
+            ),
+            SplitCommandUiRefresh {
+                sync_editor: false,
+                refresh_saved_item: true,
+                sync_split_panes: true,
+                focus_active_pane: true,
+            }
+        );
+
+        assert_eq!(
+            plan_split_command_ui_refresh(
+                CommandId::EmacsDeleteOtherWindows,
+                false,
+                &dirty_before,
+                &SplitCommandSnapshot {
+                    is_dirty: false,
+                    base_revision: Some(2),
+                    ..dirty_before.clone()
+                },
+            ),
+            SplitCommandUiRefresh {
+                sync_editor: false,
+                refresh_saved_item: true,
+                sync_split_panes: false,
+                focus_active_pane: false,
+            }
+        );
+
+        let clean_before = SplitCommandSnapshot {
+            is_dirty: false,
+            ..dirty_before.clone()
+        };
+        assert_eq!(
+            plan_split_command_ui_refresh(
+                CommandId::EmacsSplitWindowRight,
+                true,
+                &clean_before,
+                &SplitCommandSnapshot {
+                    split_orientation: SplitOrientation::Horizontal,
+                    ..clean_before.clone()
+                },
+            ),
+            SplitCommandUiRefresh {
+                sync_editor: false,
+                refresh_saved_item: false,
+                sync_split_panes: true,
+                focus_active_pane: false,
+            }
+        );
+
+        let switched_item_after = SplitCommandSnapshot {
+            selected_item_id: Some("item-b".to_string()),
+            is_dirty: false,
+            base_revision: Some(4),
+            active_split_pane: 1,
+            split_orientation: SplitOrientation::Horizontal,
+        };
+        assert_eq!(
+            plan_split_command_ui_refresh(
+                CommandId::EmacsOtherWindow,
+                true,
+                &SplitCommandSnapshot {
+                    split_orientation: SplitOrientation::Horizontal,
+                    ..dirty_before.clone()
+                },
+                &switched_item_after,
+            ),
+            SplitCommandUiRefresh {
+                sync_editor: true,
+                refresh_saved_item: true,
+                sync_split_panes: false,
+                focus_active_pane: true,
+            }
+        );
+
+        assert_eq!(
+            plan_split_command_ui_refresh(
+                CommandId::EmacsSplitWindowBelow,
+                false,
+                &dirty_before,
+                &dirty_before,
+            ),
+            SplitCommandUiRefresh {
+                sync_editor: false,
+                refresh_saved_item: false,
+                sync_split_panes: false,
+                focus_active_pane: false,
+            }
         );
     }
 }
