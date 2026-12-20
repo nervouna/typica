@@ -599,3 +599,53 @@ fn emacs_copy_region_preserves_forward_and_backward_selection_point() {
     assert_eq!(backward.clipboard_write.as_deref(), Some("bcd"));
     assert_eq!(backward.selection, Some((1, 0)));
 }
+
+#[test]
+fn emacs_mark_stays_before_pure_insertion_at_exact_offset() {
+    let mut h = EmacsHarness::new("abcdef", 0);
+    h.press(ctrl_space());
+    h.cursor = 2;
+    h.press(ctrl_space());
+    h.cursor = 5;
+    h.press(ctrl_space());
+    assert!(h.editor.is_region_active());
+
+    h.text = "abXYZcdef".to_string();
+    h.editor.adjust_marks_for_edit(2, 0, 3);
+    assert!(h.editor.is_region_active());
+    assert_eq!(h.editor.current_mark(), Some(8));
+
+    h.press(ctrl('u'));
+    h.press(ctrl_space());
+    assert_eq!(h.cursor, 8);
+    assert_eq!(h.editor.current_mark(), Some(2));
+
+    h.press(ctrl('u'));
+    h.press(ctrl_space());
+    assert_eq!(h.cursor, 2);
+    assert_eq!(h.editor.current_mark(), Some(0));
+
+    let mut active_at_insert = EmacsHarness::new("abcdef", 2);
+    active_at_insert.press(ctrl_space());
+    active_at_insert.text = "abXYZcdef".to_string();
+    active_at_insert.cursor = 5;
+    active_at_insert.editor.adjust_marks_for_edit(2, 0, 3);
+    assert_eq!(active_at_insert.editor.current_mark(), Some(2));
+    assert!(active_at_insert.editor.is_region_active());
+
+    active_at_insert.press(ctrl('w'));
+    assert_eq!(active_at_insert.text, "abcdef");
+    assert_eq!(active_at_insert.clipboard.as_deref(), Some("XYZ"));
+
+    let mut replace_boundary = EmacsHarness::new("abcdef", 2);
+    replace_boundary.press(ctrl_space());
+    replace_boundary.cursor = 5;
+    replace_boundary.press(ctrl_space());
+    replace_boundary.text = "abQcdef".to_string();
+    replace_boundary.editor.adjust_marks_for_edit(2, 3, 1);
+    assert_eq!(replace_boundary.editor.current_mark(), Some(3));
+    replace_boundary.press(ctrl('u'));
+    replace_boundary.press(ctrl_space());
+    assert_eq!(replace_boundary.cursor, 3);
+    assert_eq!(replace_boundary.editor.current_mark(), Some(2));
+}
