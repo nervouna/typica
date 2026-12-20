@@ -15,6 +15,7 @@ import io.damao.typica.state.WorkspacePaneFocus
 import io.damao.typica.ui.InspectorPresentationMode
 import io.damao.typica.ui.editor.KeymapInvocationDispatcher
 import io.damao.typica.ui.handleEditorFindBarEmacsIsearchKey
+import io.damao.typica.ui.handleEditorFindInputSubmitKey
 import io.damao.typica.ui.handleWorkspaceShortcutKey
 import io.damao.typica.ui.resolveInspectorPresentation
 import org.junit.Assert.assertEquals
@@ -1014,6 +1015,122 @@ class FormattingIndentAndNavigationTest {
                         onExecuteCommand = state::dispatchCommand,
                     ),
                 )
+            }
+        }
+    }
+
+    @Test
+    fun editorFindInputSubmitKeyRespectsPromptDirectionAndGuards() {
+        val blobsDir = tempFolder.newFolder("blobs-find-submit").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            TypicaWorkspaceState(repo).use { state ->
+                state.bootstrapColdStart()
+                val note = state.createNote(
+                    title = "Submit Direction Note",
+                    content = "alpha one alpha two alpha",
+                )
+                requireNotNull(note)
+                state.selectItem(note.item.id)
+
+                assertFalse(
+                    handleEditorFindInputSubmitKey(
+                        key = Key.Enter,
+                        isKeyDown = true,
+                        isCtrlPressed = false,
+                        isAltPressed = false,
+                        isShiftPressed = false,
+                        isMetaPressed = false,
+                        state = state.uiState.value,
+                        onSubmitFind = { state.submitEditorFind() },
+                    ),
+                )
+
+                state.updateEditorSelection(14, 14)
+                state.dispatchCommand("vim.search_backward")
+                state.updateEditorFindQuery("alpha")
+                assertEquals(1, state.uiState.value.editorFindActiveMatchIndex)
+
+                assertTrue(
+                    handleEditorFindInputSubmitKey(
+                        key = Key.Enter,
+                        isKeyDown = true,
+                        isCtrlPressed = false,
+                        isAltPressed = false,
+                        isShiftPressed = false,
+                        isMetaPressed = false,
+                        state = state.uiState.value,
+                        onSubmitFind = { state.submitEditorFind() },
+                    ),
+                )
+                assertEquals(0, state.uiState.value.editorFindActiveMatchIndex)
+
+                assertTrue(
+                    handleEditorFindInputSubmitKey(
+                        key = Key.NumPadEnter,
+                        isKeyDown = true,
+                        isCtrlPressed = false,
+                        isAltPressed = false,
+                        isShiftPressed = false,
+                        isMetaPressed = false,
+                        state = state.uiState.value,
+                        onSubmitFind = { state.submitEditorFind() },
+                    ),
+                )
+                assertEquals(2, state.uiState.value.editorFindActiveMatchIndex)
+
+                assertFalse(
+                    handleEditorFindInputSubmitKey(
+                        key = Key.Enter,
+                        isKeyDown = false,
+                        isCtrlPressed = false,
+                        isAltPressed = false,
+                        isShiftPressed = false,
+                        isMetaPressed = false,
+                        state = state.uiState.value,
+                        onSubmitFind = { state.submitEditorFind() },
+                    ),
+                )
+                assertFalse(
+                    handleEditorFindInputSubmitKey(
+                        key = Key.Enter,
+                        isKeyDown = true,
+                        isCtrlPressed = true,
+                        isAltPressed = false,
+                        isShiftPressed = false,
+                        isMetaPressed = false,
+                        state = state.uiState.value,
+                        onSubmitFind = { state.submitEditorFind() },
+                    ),
+                )
+                assertFalse(
+                    handleEditorFindInputSubmitKey(
+                        key = Key.Enter,
+                        isKeyDown = true,
+                        isCtrlPressed = false,
+                        isAltPressed = false,
+                        isShiftPressed = false,
+                        isMetaPressed = false,
+                        state = state.uiState.value,
+                        hasLocalModalOpen = true,
+                        onSubmitFind = { state.submitEditorFind() },
+                    ),
+                )
+                assertEquals(2, state.uiState.value.editorFindActiveMatchIndex)
+
+                state.dispatchCommand("vim.search_forward")
+                assertTrue(
+                    handleEditorFindInputSubmitKey(
+                        key = Key.Enter,
+                        isKeyDown = true,
+                        isCtrlPressed = false,
+                        isAltPressed = false,
+                        isShiftPressed = false,
+                        isMetaPressed = false,
+                        state = state.uiState.value,
+                        onSubmitFind = { state.submitEditorFind() },
+                    ),
+                )
+                assertEquals(0, state.uiState.value.editorFindActiveMatchIndex)
             }
         }
     }

@@ -441,6 +441,7 @@ fun TypicaWorkspaceScreen(
                     onToggleEditorFindCaseSensitive = workspaceState::setEditorFindCaseSensitive,
                     onFindNextMatch = { workspaceState.findNextEditorMatch() },
                     onFindPreviousMatch = { workspaceState.findPreviousEditorMatch() },
+                    onSubmitEditorFind = { workspaceState.submitEditorFind() },
                     onToggleEditorReplaceVisible = workspaceState::toggleEditorReplaceVisible,
                     onReplaceCurrentMatch = { workspaceState.replaceCurrentEditorMatch() },
                     onReplaceAllMatches = { workspaceState.replaceAllEditorMatches() },

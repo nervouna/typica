@@ -117,6 +117,11 @@ internal object KeymapInvocationDispatcher {
         "vim.delete_line",
     )
 
+    private val repeatableExternalCommands = setOf(
+        "vim.search_next",
+        "vim.search_prev",
+    )
+
     fun dispatch(
         initialState: TextBufferState,
         result: KeymapInterceptResult,
@@ -176,7 +181,14 @@ internal object KeymapInvocationDispatcher {
                     applyOutcome(outcome)
                 }
             } else {
-                onExecuteCommand(inv.commandId)
+                val repeats = if (inv.commandId in repeatableExternalCommands) {
+                    inv.count.toLong().coerceIn(1L, 10_000L).toInt()
+                } else {
+                    1
+                }
+                repeat(repeats) {
+                    onExecuteCommand(inv.commandId)
+                }
             }
         }
     }
