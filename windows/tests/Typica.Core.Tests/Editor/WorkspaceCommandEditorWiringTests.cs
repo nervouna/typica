@@ -1021,8 +1021,8 @@ public sealed class WorkspaceCommandEditorWiringTests : IDisposable
         Assert.Equal(VimSearchDirection.Backward, layout.FindReplace.VimSearchDirection);
 
         layout.FindReplace.VimSearchDirection = VimSearchDirection.Forward;
-        layout.FindReplace.SetFindText("alpha");
         layout.SetEditorSelection(0, 5);
+        layout.FindReplace.SetFindText("alpha");
         var executor = new TypicaEditingCommandExecutor(cmd => { dispatcher.Execute(cmd); });
         var dummyBuffer = new TestableTextBuffer(note.Item.ContentInline ?? string.Empty);
         executor.Execute(
