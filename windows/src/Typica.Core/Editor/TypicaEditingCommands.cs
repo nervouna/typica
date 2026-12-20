@@ -200,7 +200,17 @@ public sealed class TypicaEditingCommandExecutor
 
         if (IsWorkspaceOrExternalCommand(commandId))
         {
-            _onWorkspaceCommand(commandId);
+            if (commandId is "vim.search_next" or "vim.search_prev")
+            {
+                for (var i = 0; i < count; i++)
+                {
+                    _onWorkspaceCommand(commandId);
+                }
+            }
+            else
+            {
+                _onWorkspaceCommand(commandId);
+            }
             return;
         }
 

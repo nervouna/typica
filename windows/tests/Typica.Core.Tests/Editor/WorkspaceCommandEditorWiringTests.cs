@@ -832,4 +832,251 @@ public sealed class WorkspaceCommandEditorWiringTests : IDisposable
         Assert.Null(WorkspaceCommandDispatcher.ResolveAcceleratorCommand("nav.close_tab", FfiKeymapMode.Emacs, true, false));
         Assert.Equal("nav.close_tab", WorkspaceCommandDispatcher.ResolveAcceleratorCommand("nav.close_tab", FfiKeymapMode.Emacs, false, false));
     }
+
+    [Fact]
+    public void CommandPaletteCatalogIncludesVimSearchAndEmacsFindFile()
+    {
+        var catalog = CommandPaletteEngine.BuildCatalog();
+        var ids = catalog.Select(c => c.Id).ToHashSet(StringComparer.Ordinal);
+
+        Assert.Contains("emacs.find_file", ids);
+        Assert.Contains("vim.search_forward", ids);
+        Assert.Contains("vim.search_backward", ids);
+        Assert.Contains("vim.search_next", ids);
+        Assert.Contains("vim.search_prev", ids);
+
+        Assert.Equal("Ctrl+X Ctrl+F", catalog.Single(c => c.Id == "emacs.find_file").ShortcutHint);
+        Assert.Equal("/", catalog.Single(c => c.Id == "vim.search_forward").ShortcutHint);
+        Assert.Equal("?", catalog.Single(c => c.Id == "vim.search_backward").ShortcutHint);
+        Assert.Equal("n", catalog.Single(c => c.Id == "vim.search_next").ShortcutHint);
+        Assert.Equal("N", catalog.Single(c => c.Id == "vim.search_prev").ShortcutHint);
+
+        Assert.Equal("emacs.find_file", CommandPaletteEngine.Filter(catalog, "emacs.find_file").First().Id);
+        Assert.Equal("vim.search_forward", CommandPaletteEngine.Filter(catalog, "vim.search_forward").First().Id);
+        Assert.Equal("vim.search_backward", CommandPaletteEngine.Filter(catalog, "vim.search_backward").First().Id);
+        Assert.Equal("vim.search_next", CommandPaletteEngine.Filter(catalog, "vim.search_next").First().Id);
+        Assert.Equal("vim.search_prev", CommandPaletteEngine.Filter(catalog, "vim.search_prev").First().Id);
+    }
+
+    [Fact]
+    public void VimSearchForwardAndBackwardTrackDirectionBackwardMatchSelectionAndSubmit()
+    {
+        var (bridge, store, layout, dispatcher, focusCalls) = CreateWorkspace("vim-search-direction");
+        using var _ = bridge;
+
+        var note = store.CreateItem("Search Note", "alpha mid alpha tail alpha", FfiItemKind.Markdown);
+        Assert.NotNull(note);
+        Assert.Equal(VimSearchDirection.Forward, layout.FindReplace.VimSearchDirection);
+        Assert.False(layout.FindReplace.IsBackwardPrompt);
+
+        layout.SetEditorSelection(16, 0);
+        var focusBefore = layout.FindReplace.FocusToken;
+        var revealBefore = layout.FindReplace.RevealToken;
+
+        Assert.True(dispatcher.Execute("vim.search_backward"));
+        Assert.True(layout.FindReplace.IsVisible);
+        Assert.False(layout.FindReplace.IsReplaceVisible);
+        Assert.Equal(VimSearchDirection.Backward, layout.FindReplace.VimSearchDirection);
+        Assert.True(layout.FindReplace.IsBackwardPrompt);
+        Assert.Equal(focusBefore + 1, layout.FindReplace.FocusToken);
+        Assert.Equal(revealBefore + 1, layout.FindReplace.RevealToken);
+        Assert.Empty(focusCalls);
+
+        layout.FindReplace.SetFindText("alpha");
+        Assert.Equal(3, layout.FindReplace.MatchCount);
+        Assert.Equal(1, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(10, 5), layout.FindReplace.ActiveMatchRange);
+        Assert.Equal(10, layout.EditorSelectionStart);
+        Assert.Equal(5, layout.EditorSelectionLength);
+
+        Assert.True(dispatcher.SubmitFindPrompt());
+        Assert.Equal(0, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(0, 5), layout.FindReplace.ActiveMatchRange);
+
+        Assert.True(dispatcher.SubmitFindPrompt());
+        Assert.Equal(2, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(21, 5), layout.FindReplace.ActiveMatchRange);
+
+        Assert.True(dispatcher.SubmitFindPrompt(shiftDown: true));
+        Assert.Equal(0, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(0, 5), layout.FindReplace.ActiveMatchRange);
+
+        layout.FindReplace.Close();
+        Assert.False(layout.FindReplace.IsVisible);
+        Assert.False(layout.FindReplace.IsBackwardPrompt);
+        Assert.Equal(VimSearchDirection.Backward, layout.FindReplace.VimSearchDirection);
+
+        Assert.True(dispatcher.Execute("vim.search_next"));
+        Assert.Equal(2, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(21, 5), layout.FindReplace.ActiveMatchRange);
+
+        Assert.True(dispatcher.Execute("vim.search_next"));
+        Assert.Equal(1, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(10, 5), layout.FindReplace.ActiveMatchRange);
+
+        Assert.True(dispatcher.Execute("vim.search_prev"));
+        Assert.Equal(2, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(21, 5), layout.FindReplace.ActiveMatchRange);
+
+        Assert.True(dispatcher.Execute("vim.search_backward"));
+        Assert.True(layout.FindReplace.IsBackwardPrompt);
+        Assert.True(dispatcher.Execute("emacs.isearch_forward"));
+        Assert.False(layout.FindReplace.IsBackwardPrompt);
+        Assert.Equal(0, layout.FindReplace.ActiveMatchIndex);
+
+        Assert.True(dispatcher.Execute("vim.search_backward"));
+        Assert.True(layout.FindReplace.IsBackwardPrompt);
+        Assert.True(dispatcher.Execute("emacs.isearch_backward"));
+        Assert.False(layout.FindReplace.IsBackwardPrompt);
+
+        Assert.True(dispatcher.Execute("vim.search_backward"));
+        Assert.True(layout.FindReplace.IsBackwardPrompt);
+        Assert.True(dispatcher.Execute("editor.find"));
+        Assert.False(layout.FindReplace.IsBackwardPrompt);
+
+        layout.SetEditorSelection(6, 0);
+        Assert.True(dispatcher.Execute("vim.search_forward"));
+        Assert.Equal(VimSearchDirection.Forward, layout.FindReplace.VimSearchDirection);
+        Assert.False(layout.FindReplace.IsBackwardPrompt);
+        Assert.Equal(1, layout.FindReplace.ActiveMatchIndex);
+        Assert.True(dispatcher.SubmitFindPrompt());
+        Assert.Equal(2, layout.FindReplace.ActiveMatchIndex);
+        Assert.True(dispatcher.Execute("vim.search_next"));
+        Assert.Equal(0, layout.FindReplace.ActiveMatchIndex);
+        Assert.True(dispatcher.Execute("vim.search_prev"));
+        Assert.Equal(2, layout.FindReplace.ActiveMatchIndex);
+
+        var wrapNote = store.CreateItem("Wrap Note", "xx alpha yy alpha", FfiItemKind.Plaintext);
+        Assert.NotNull(wrapNote);
+        layout.FindReplace.Clear(closeBar: true, clearQueries: true);
+        layout.SetEditorSelection(0, 0);
+        Assert.True(dispatcher.Execute("vim.search_backward"));
+        layout.FindReplace.SetFindText("alpha");
+        Assert.Equal(1, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(12, 5), layout.FindReplace.ActiveMatchRange);
+    }
+
+    [Fact]
+    public void VimSearchEmptyQueryPreservesDirectionAndCountRepeatsAndFallbacksAndLocks()
+    {
+        var appLocked = false;
+        var (bridge, store, layout, dispatcher, focusCalls) = CreateWorkspace("vim-search-empty-and-locks", () => appLocked);
+        using var _ = bridge;
+
+        Assert.True(dispatcher.Execute("vim.search_forward"));
+        Assert.False(layout.FindReplace.IsVisible);
+        Assert.True(layout.IsSearchFocused);
+        Assert.Single(focusCalls);
+
+        layout.ClearTransientFocus();
+        Assert.True(dispatcher.Execute("vim.search_backward"));
+        Assert.False(layout.FindReplace.IsVisible);
+        Assert.True(layout.IsSearchFocused);
+        Assert.Equal(2, focusCalls.Count);
+
+        Assert.False(dispatcher.Execute("vim.search_next"));
+        Assert.False(dispatcher.Execute("vim.search_prev"));
+        Assert.Equal(2, focusCalls.Count);
+
+        var imageItem = store.CreateItem("Image", string.Empty, FfiItemKind.Image);
+        Assert.NotNull(imageItem);
+        Assert.False(dispatcher.Execute("vim.search_next"));
+        Assert.False(dispatcher.Execute("vim.search_prev"));
+
+        var note = store.CreateItem("Note", "alpha mid alpha tail alpha", FfiItemKind.Markdown);
+        Assert.NotNull(note);
+        layout.FindReplace.Clear(closeBar: true, clearQueries: true);
+        layout.FindReplace.VimSearchDirection = VimSearchDirection.Forward;
+
+        layout.SetEditorSelection(16, 0);
+        Assert.True(dispatcher.Execute("vim.search_prev"));
+        Assert.True(layout.FindReplace.IsVisible);
+        Assert.True(layout.FindReplace.IsBackwardPrompt);
+        Assert.Equal(VimSearchDirection.Forward, layout.FindReplace.VimSearchDirection);
+
+        Assert.True(dispatcher.SubmitFindPrompt());
+        Assert.True(layout.FindReplace.IsVisible);
+        Assert.True(layout.FindReplace.IsBackwardPrompt);
+        Assert.Equal(VimSearchDirection.Forward, layout.FindReplace.VimSearchDirection);
+
+        layout.FindReplace.SetFindText("alpha");
+        Assert.Equal(1, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(10, 5), layout.FindReplace.ActiveMatchRange);
+        Assert.True(dispatcher.SubmitFindPrompt());
+        Assert.Equal(0, layout.FindReplace.ActiveMatchIndex);
+        Assert.True(dispatcher.Execute("vim.search_next"));
+        Assert.Equal(1, layout.FindReplace.ActiveMatchIndex);
+
+        layout.FindReplace.Clear(closeBar: true, clearQueries: true);
+        layout.FindReplace.VimSearchDirection = VimSearchDirection.Backward;
+        Assert.True(dispatcher.Execute("vim.search_next"));
+        Assert.True(layout.FindReplace.IsVisible);
+        Assert.True(layout.FindReplace.IsBackwardPrompt);
+        Assert.Equal(VimSearchDirection.Backward, layout.FindReplace.VimSearchDirection);
+
+        layout.FindReplace.Close();
+        Assert.True(dispatcher.Execute("vim.search_prev"));
+        Assert.True(layout.FindReplace.IsVisible);
+        Assert.False(layout.FindReplace.IsBackwardPrompt);
+        Assert.Equal(VimSearchDirection.Backward, layout.FindReplace.VimSearchDirection);
+
+        layout.FindReplace.VimSearchDirection = VimSearchDirection.Forward;
+        layout.FindReplace.SetFindText("alpha");
+        layout.SetEditorSelection(0, 5);
+        var executor = new TypicaEditingCommandExecutor(cmd => _ = dispatcher.Execute(cmd));
+        var dummyBuffer = new TestableTextBuffer(note.Item.ContentInline);
+        executor.Execute(
+            new FfiCommandInvocation("vim.search_next", 2, null, null, null, null, null, null),
+            dummyBuffer,
+            FfiKeymapMode.Vim);
+        Assert.Equal(2, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(21, 5), layout.FindReplace.ActiveMatchRange);
+
+        executor.Execute(
+            new FfiCommandInvocation("vim.search_prev", 2, null, null, null, null, null, null),
+            dummyBuffer,
+            FfiKeymapMode.Vim);
+        Assert.Equal(0, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(0, 5), layout.FindReplace.ActiveMatchRange);
+
+        bridge.SetupVault("correct horse battery staple");
+        var vaultFolder = store.CreateFolder("Vault", isVault: true)!;
+        var secret = store.CreateItem("Secret", "secret alpha", FfiItemKind.Markdown, vaultFolder.Id, encrypt: true)!;
+        Assert.NotNull(secret);
+        Assert.True(dispatcher.Execute("app.lock_vault"));
+        Assert.False(dispatcher.Execute("vim.search_forward"));
+        Assert.False(dispatcher.Execute("vim.search_backward"));
+        Assert.False(dispatcher.Execute("vim.search_next"));
+        Assert.False(dispatcher.Execute("vim.search_prev"));
+        Assert.False(dispatcher.SubmitFindPrompt());
+
+        Assert.True(store.UnlockVault("correct horse battery staple"));
+        Assert.True(dispatcher.SelectItem(note.Item.Id));
+        appLocked = true;
+        Assert.False(dispatcher.Execute("vim.search_forward"));
+        Assert.False(dispatcher.Execute("vim.search_backward"));
+        Assert.False(dispatcher.Execute("vim.search_next"));
+        Assert.False(dispatcher.Execute("vim.search_prev"));
+        Assert.False(dispatcher.SubmitFindPrompt());
+    }
+
+    [Fact]
+    public void EmacsFindFileOpensCommandPaletteAndRespectsAppLock()
+    {
+        var appLocked = false;
+        var (bridge, store, layout, dispatcher, focusCalls) = CreateWorkspace("emacs-find-file", () => appLocked);
+        using var _ = bridge;
+
+        Assert.False(layout.IsCommandPaletteOpen);
+        Assert.True(dispatcher.Execute("emacs.find_file"));
+        Assert.True(layout.IsCommandPaletteOpen);
+        Assert.Empty(focusCalls);
+
+        layout.CloseCommandPalette();
+        Assert.False(layout.IsCommandPaletteOpen);
+
+        appLocked = true;
+        Assert.False(dispatcher.Execute("emacs.find_file"));
+        Assert.False(layout.IsCommandPaletteOpen);
+    }
 }

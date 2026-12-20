@@ -286,4 +286,52 @@ public sealed class KeymapParityAndEditingTests
         Assert.Contains("item.delete", approvedDelete.Commands);
         Assert.Contains("item.delete", workspaceCommands);
     }
+
+    [Fact]
+    public void VimSearchCountsAndEmacsFindFileForwardToWorkspaceCommands()
+    {
+        var workspaceCommands = new List<string>();
+        var executor = new TypicaEditingCommandExecutor(cmd => workspaceCommands.Add(cmd));
+        var buffer = new TestableTextBuffer("alpha mid alpha tail alpha");
+        using var vimController = new TypicaKeymapController(
+            FfiKeymapMode.Vim,
+            new TsfImeCoordinator(new NoOpTsfInputMethodSwitcher()));
+
+        var forwardRes = executor.HandleKey(new KeyInputEvent("/"), vimController, buffer);
+        Assert.Equal("vim.search_forward", forwardRes.Invocations.FirstOrDefault()?.CommandId);
+
+        var backwardRes = executor.HandleKey(new KeyInputEvent("?"), vimController, buffer);
+        Assert.Equal("vim.search_backward", backwardRes.Invocations.FirstOrDefault()?.CommandId);
+
+        executor.HandleKey(new KeyInputEvent("3"), vimController, buffer);
+        var nextCountRes = executor.HandleKey(new KeyInputEvent("n"), vimController, buffer);
+        Assert.Equal("vim.search_next", nextCountRes.Invocations.FirstOrDefault()?.CommandId);
+        Assert.Equal(3u, nextCountRes.Invocations.FirstOrDefault()?.Count);
+
+        executor.HandleKey(new KeyInputEvent("2"), vimController, buffer);
+        var prevCountRes = executor.HandleKey(new KeyInputEvent("N", Shift: true), vimController, buffer);
+        Assert.Equal("vim.search_prev", prevCountRes.Invocations.FirstOrDefault()?.CommandId);
+        Assert.Equal(2u, prevCountRes.Invocations.FirstOrDefault()?.Count);
+
+        using var emacsController = new TypicaKeymapController(
+            FfiKeymapMode.Emacs,
+            new TsfImeCoordinator(new NoOpTsfInputMethodSwitcher()));
+        executor.HandleKey(new KeyInputEvent("x", Ctrl: true), emacsController, buffer);
+        var findFileRes = executor.HandleKey(new KeyInputEvent("f", Ctrl: true), emacsController, buffer);
+        Assert.Equal("emacs.find_file", findFileRes.Invocations.FirstOrDefault()?.CommandId);
+
+        Assert.Equal(
+            new[]
+            {
+                "vim.search_forward",
+                "vim.search_backward",
+                "vim.search_next",
+                "vim.search_next",
+                "vim.search_next",
+                "vim.search_prev",
+                "vim.search_prev",
+                "emacs.find_file"
+            },
+            workspaceCommands);
+    }
 }

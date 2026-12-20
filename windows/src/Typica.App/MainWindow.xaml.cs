@@ -1444,7 +1444,7 @@ public sealed partial class MainWindow : Window
         if (e.Key == VirtualKey.Enter)
         {
             var shiftDown = (InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift) & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down;
-            _dispatcher.Execute(shiftDown ? "editor.find_prev" : "editor.find_next");
+            _dispatcher.SubmitFindPrompt(shiftDown);
             e.Handled = true;
         }
         else if (e.Key == VirtualKey.Escape)
