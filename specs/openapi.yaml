@@ -14,10 +14,14 @@ tags:
   - name: Folders
   - name: Tags
   - name: Items
+  - name: Search
+  - name: AI
   - name: Graph
   - name: Blobs
   - name: Config
   - name: Shares
+  - name: Sync
+  - name: MCP
 paths:
   /health:
     get:
@@ -27,8 +31,34 @@ paths:
       responses:
         "200":
           description: Service healthy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
         "503":
           description: D1 unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+  /v1/health:
+    get:
+      tags: [Health]
+      summary: Versioned health check
+      security: []
+      responses:
+        "200":
+          description: Service healthy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+        "503":
+          description: D1 unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
   /v1/auth/setup:
     post:
       tags: [Auth]
@@ -679,6 +709,78 @@ paths:
           description: Item or blob not found
         "422":
           description: Item content could not be parsed
+  /v1/search:
+    post:
+      tags: [Search]
+      summary: Execute hybrid FTS5 and semantic Vectorize search with RRF fusion
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SearchQueryRequest"
+      responses:
+        "200":
+          description: Hybrid search results
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HybridSearchResponse"
+        "400":
+          description: Invalid search query or date_range
+        "401":
+          description: Unauthorized
+        "403":
+          description: Forbidden (missing search scope or folder access denied)
+  /v1/ai/reindex/{id}:
+    get:
+      tags: [AI]
+      summary: Get AI indexing status and effective folder policy for an item
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Item AI indexing status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AiReindexStatusResponse"
+        "401":
+          description: Unauthorized
+        "403":
+          description: Forbidden (insufficient scope, folder access denied, or encrypted vault item)
+        "404":
+          description: Item not found
+    post:
+      tags: [AI]
+      summary: Enqueue manual AI reindex for a non-encrypted item
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: AI indexing disabled by policy or queue unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AiReindexEnqueueResponse"
+        "202":
+          description: AI reindex job queued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AiReindexEnqueueResponse"
+        "401":
+          description: Unauthorized
+        "403":
+          description: Forbidden (insufficient scope, folder access denied, or encrypted vault item)
+        "404":
+          description: Item not found
   /v1/graph:
     get:
       tags: [Graph]
@@ -1121,6 +1223,82 @@ paths:
           description: Blob not found
         "416":
           description: Range Not Satisfiable
+  /v1/sync/delta:
+    get:
+      tags: [Sync]
+      summary: Fetch incremental sync log entries and hydrated entities since sequence cursor
+      parameters:
+        - name: since_seq
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 500, default: 200 }
+        - name: folder_id
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Sync delta page
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncDeltaResponse"
+        "400":
+          description: Invalid since_seq or limit parameter
+        "401":
+          description: Unauthorized
+        "403":
+          description: Forbidden (insufficient scope or folder/vault access denied)
+  /v1/sync/push:
+    post:
+      tags: [Sync]
+      summary: Push idempotent batch of item, folder, tag, and config mutations
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SyncPushRequest"
+      responses:
+        "200":
+          description: Batch mutation results and conflicts
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncPushResponse"
+        "400":
+          description: Validation failed or invalid mutation payload
+        "401":
+          description: Unauthorized
+        "403":
+          description: Forbidden (folder scope, owner scope, owner session, or vault restriction)
+        "404":
+          description: Referenced entity, folder, tag, or blob not found
+        "409":
+          description: Mutation conflict
+        "413":
+          description: Inline content exceeds 256 KB limit
+  /v1/sync/ws:
+    get:
+      tags: [Sync]
+      summary: Upgrade to SyncHub WebSocket stream for real-time sync notifications
+      parameters:
+        - name: Upgrade
+          in: header
+          required: true
+          schema:
+            type: string
+            enum: [websocket]
+      responses:
+        "101":
+          description: Switching Protocols to WebSocket stream
+        "401":
+          description: Unauthorized
+        "403":
+          description: Forbidden (insufficient scope or folder access denied)
+        "426":
+          description: Expected Upgrade websocket header
   /.well-known/oauth-protected-resource:
     get:
       tags: [OAuth]
@@ -1333,6 +1511,90 @@ paths:
           description: Missing token
         "401":
           description: Client authentication failed
+  /mcp:
+    get:
+      tags: [MCP]
+      summary: Open MCP Streamable HTTP Server-Sent Events stream
+      parameters:
+        - name: Accept
+          in: header
+          schema: { type: string }
+      responses:
+        "200":
+          description: SSE stream ready
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "401":
+          description: Unauthorized (includes WWW-Authenticate Bearer resource_metadata header)
+        "405":
+          description: Method Not Allowed when Accept does not include text/event-stream
+    post:
+      tags: [MCP]
+      summary: Handle MCP Streamable HTTP JSON-RPC 2.0 request or batch
+      parameters:
+        - name: Mcp-Session-Id
+          in: header
+          schema: { type: string }
+        - name: Accept
+          in: header
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: "#/components/schemas/JsonRpcRequest"
+                - type: array
+                  minItems: 1
+                  items:
+                    $ref: "#/components/schemas/JsonRpcRequest"
+      responses:
+        "200":
+          description: JSON-RPC 2.0 response or batch (JSON or SSE event stream)
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/JsonRpcResponse"
+                  - type: array
+                    items:
+                      $ref: "#/components/schemas/JsonRpcResponse"
+            text/event-stream:
+              schema:
+                type: string
+        "202":
+          description: JSON-RPC notification accepted with empty body
+        "400":
+          description: Parse error or empty batch
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JsonRpcErrorResponse"
+        "401":
+          description: Unauthorized (includes WWW-Authenticate Bearer resource_metadata header)
+    delete:
+      tags: [MCP]
+      summary: Terminate MCP Streamable HTTP session
+      parameters:
+        - name: Mcp-Session-Id
+          in: header
+          schema: { type: string }
+      responses:
+        "200":
+          description: MCP session closed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, session_id]
+                properties:
+                  ok: { type: boolean }
+                  session_id: { type: [string, "null"] }
+        "401":
+          description: Unauthorized (includes WWW-Authenticate Bearer resource_metadata header)
 components:
   securitySchemes:
     bearerAuth:
@@ -1495,3 +1757,310 @@ components:
         where: { type: object, additionalProperties: true }
         offset: { type: integer, minimum: 0, default: 0 }
         limit: { type: integer, minimum: 1, maximum: 500, default: 50 }
+    HealthResponse:
+      type: object
+      required: [status, d1]
+      properties:
+        status: { type: string, enum: [ok, error] }
+        d1: { type: string, enum: [ok, unavailable] }
+    SearchKindFilter:
+      oneOf:
+        - $ref: "#/components/schemas/ItemKind"
+        - type: array
+          minItems: 1
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/ItemKind"
+    SearchDateRange:
+      type: object
+      properties:
+        from:
+          oneOf:
+            - type: number
+            - type: string
+        to:
+          oneOf:
+            - type: number
+            - type: string
+        field: { type: string, enum: [created_at, updated_at], default: updated_at }
+    SearchFilters:
+      type: object
+      properties:
+        kind: { $ref: "#/components/schemas/SearchKindFilter" }
+        folder_id: { type: string, minLength: 1, maxLength: 128 }
+        folder: { type: string, minLength: 1, maxLength: 128 }
+        tags:
+          type: array
+          maxItems: 50
+          items: { type: string, minLength: 1, maxLength: 128 }
+        date_range: { $ref: "#/components/schemas/SearchDateRange" }
+    SearchQueryRequest:
+      type: object
+      required: [query]
+      properties:
+        query: { type: string, minLength: 1, maxLength: 2000 }
+        mode: { type: string, enum: [hybrid, keyword, semantic], default: hybrid }
+        kind: { $ref: "#/components/schemas/SearchKindFilter" }
+        folder_id: { type: string, minLength: 1, maxLength: 128 }
+        folder: { type: string, minLength: 1, maxLength: 128 }
+        tags:
+          type: array
+          maxItems: 50
+          items: { type: string, minLength: 1, maxLength: 128 }
+        date_range: { $ref: "#/components/schemas/SearchDateRange" }
+        filters: { $ref: "#/components/schemas/SearchFilters" }
+        limit: { type: integer, minimum: 1, maximum: 100, default: 20 }
+        offset: { type: integer, minimum: 0, default: 0 }
+        rrf_k: { type: integer, minimum: 1, maximum: 1000, default: 60 }
+    HybridSearchResultItem:
+      type: object
+      required: [item_id, title, kind, mime_type, folder_id, snippet, score, fts_rank, vector_rank, vector_score, tags, created_at, updated_at]
+      properties:
+        item_id: { type: string }
+        title: { type: string }
+        kind: { $ref: "#/components/schemas/ItemKind" }
+        mime_type: { type: string }
+        folder_id: { type: [string, "null"] }
+        snippet: { type: string }
+        score: { type: number }
+        fts_rank: { type: [integer, "null"] }
+        vector_rank: { type: [integer, "null"] }
+        vector_score: { type: [number, "null"] }
+        tags:
+          type: array
+          items: { type: string }
+        created_at: { type: integer }
+        updated_at: { type: integer }
+    HybridSearchResponse:
+      type: object
+      required: [query, mode_requested, mode_used, degraded, total, limit, offset, results]
+      properties:
+        query: { type: string }
+        mode_requested: { type: string, enum: [hybrid, keyword, semantic] }
+        mode_used: { type: string, enum: [hybrid, fts5_only, semantic_only] }
+        degraded: { type: boolean }
+        total: { type: integer }
+        limit: { type: integer }
+        offset: { type: integer }
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/HybridSearchResultItem"
+    AiReindexStatusResponse:
+      type: object
+      required: [item_id, ai_index_status, ai_enabled, policy_reason, revision, updated_at]
+      properties:
+        item_id: { type: string }
+        ai_index_status: { type: string, enum: [disabled, pending, indexed, failed] }
+        ai_enabled: { type: boolean }
+        policy_reason: { type: [string, "null"] }
+        revision: { type: integer }
+        updated_at: { type: integer }
+    AiReindexEnqueueResponse:
+      type: object
+      required: [item_id, queued, ai_index_status]
+      properties:
+        item_id: { type: string }
+        queued: { type: boolean }
+        ai_index_status: { type: string, enum: [disabled, pending, indexed, failed] }
+        reason: { type: string }
+    ConfigEntry:
+      type: object
+      required: [key, value, revision, updated_at]
+      properties:
+        key: { type: string }
+        value: {}
+        revision: { type: integer }
+        updated_at: { type: integer }
+    SyncEntityType:
+      type: string
+      enum: [item, folder, tag, config]
+    SyncOp:
+      type: string
+      enum: [upsert, delete]
+    SyncDeltaEntry:
+      type: object
+      required: [seq, entity_type, entity_id, op, payload, created_at]
+      properties:
+        seq: { type: integer }
+        entity_type: { $ref: "#/components/schemas/SyncEntityType" }
+        entity_id: { type: string }
+        op: { $ref: "#/components/schemas/SyncOp" }
+        payload: { type: [object, "null"], additionalProperties: true }
+        created_at: { type: integer }
+    SyncDeltaItem:
+      type: object
+      properties:
+        id: { type: string }
+        folder_id: { type: [string, "null"] }
+        kind: { $ref: "#/components/schemas/ItemKind" }
+        mime_type: { type: string }
+        title: { type: string }
+        content_inline: { type: [string, "null"] }
+        blob_sha256: { type: [string, "null"] }
+        blob_url: { type: [string, "null"] }
+        byte_size: { type: integer }
+        metadata: { type: object, additionalProperties: true }
+        extracted_text: { type: [string, "null"] }
+        encryption_mode: { type: string, enum: [none, e2ee_v1] }
+        encryption_meta: { type: [object, "null"], additionalProperties: true }
+        ai_index_status: { type: string, enum: [disabled, pending, indexed, failed] }
+        revision: { type: integer }
+        pinned: { type: boolean }
+        created_at: { type: integer }
+        updated_at: { type: integer }
+        deleted_at: { type: [integer, "null"] }
+        tags:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string }
+              name: { type: string }
+              color: { type: [string, "null"] }
+    SyncDeltaResponse:
+      type: object
+      required: [since_seq, latest_seq, has_more, entries, entities]
+      properties:
+        since_seq: { type: integer }
+        latest_seq: { type: integer }
+        has_more: { type: boolean }
+        entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/SyncDeltaEntry"
+        entities:
+          type: object
+          required: [items, folders, tags, config]
+          properties:
+            items:
+              type: array
+              items:
+                $ref: "#/components/schemas/SyncDeltaItem"
+            folders:
+              type: array
+              items:
+                $ref: "#/components/schemas/Folder"
+            tags:
+              type: array
+              items:
+                $ref: "#/components/schemas/Tag"
+            config:
+              type: array
+              items:
+                $ref: "#/components/schemas/ConfigEntry"
+    SyncPushMutation:
+      type: object
+      required: [client_mutation_id, entity_type, op]
+      properties:
+        client_mutation_id: { type: string, minLength: 1, maxLength: 128 }
+        entity_type: { $ref: "#/components/schemas/SyncEntityType" }
+        entity_id: { type: string, minLength: 1, maxLength: 128 }
+        op: { $ref: "#/components/schemas/SyncOp" }
+        base_revision: { type: [integer, "null"], minimum: 0 }
+        permanent:
+          oneOf:
+            - type: boolean
+            - type: integer
+              enum: [0, 1]
+        data: { type: object, additionalProperties: true }
+        payload: { type: object, additionalProperties: true }
+    SyncPushRequest:
+      type: object
+      required: [mutations]
+      properties:
+        mutations:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/SyncPushMutation"
+    SyncPushMutationResult:
+      type: object
+      required: [client_mutation_id, status, replayed, entity_type, entity_id, op, seq]
+      additionalProperties: true
+      properties:
+        client_mutation_id: { type: string }
+        status: { type: string, enum: [applied, conflict] }
+        replayed: { type: boolean }
+        entity_type: { $ref: "#/components/schemas/SyncEntityType" }
+        entity_id: { type: string }
+        op: { $ref: "#/components/schemas/SyncOp" }
+        seq: { type: [integer, "null"] }
+        revision: { type: integer }
+        permanent: { type: boolean }
+        deleted_at: { type: integer }
+        item: { $ref: "#/components/schemas/SyncDeltaItem" }
+        folder: { $ref: "#/components/schemas/Folder" }
+        tag: { $ref: "#/components/schemas/Tag" }
+        entry: { $ref: "#/components/schemas/ConfigEntry" }
+        base_revision: { type: integer }
+        current_revision: { type: integer }
+        conflict_item_id: { type: string }
+        conflict_item: { $ref: "#/components/schemas/SyncDeltaItem" }
+        current_item:
+          oneOf:
+            - $ref: "#/components/schemas/SyncDeltaItem"
+            - type: "null"
+        current_entry:
+          oneOf:
+            - $ref: "#/components/schemas/ConfigEntry"
+            - type: "null"
+        conflict: { type: object, additionalProperties: true }
+        redacted: { type: boolean }
+    SyncPushResponse:
+      type: object
+      required: [results, conflicts, latest_seq]
+      properties:
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/SyncPushMutationResult"
+        conflicts:
+          type: array
+          items:
+            $ref: "#/components/schemas/SyncPushMutationResult"
+        latest_seq: { type: integer }
+    JsonRpcRequest:
+      type: object
+      required: [jsonrpc, method]
+      properties:
+        jsonrpc: { type: string, const: "2.0" }
+        id:
+          oneOf:
+            - type: string
+            - type: number
+        method: { type: string }
+        params: {}
+    JsonRpcErrorObject:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: integer }
+        message: { type: string }
+        data: {}
+    JsonRpcSuccessResponse:
+      type: object
+      required: [jsonrpc, id, result]
+      properties:
+        jsonrpc: { type: string, const: "2.0" }
+        id:
+          oneOf:
+            - type: string
+            - type: number
+        result: {}
+    JsonRpcErrorResponse:
+      type: object
+      required: [jsonrpc, id, error]
+      properties:
+        jsonrpc: { type: string, const: "2.0" }
+        id:
+          oneOf:
+            - type: string
+            - type: number
+            - type: "null"
+        error: { $ref: "#/components/schemas/JsonRpcErrorObject" }
+    JsonRpcResponse:
+      oneOf:
+        - $ref: "#/components/schemas/JsonRpcSuccessResponse"
+        - $ref: "#/components/schemas/JsonRpcErrorResponse"
