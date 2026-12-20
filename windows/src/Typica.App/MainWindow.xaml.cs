@@ -187,6 +187,7 @@ public sealed partial class MainWindow : Window
         AddAccelerator(VirtualKey.N, VirtualKeyModifiers.Control, "item.new");
         AddAccelerator(VirtualKey.N, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, "item.quick_capture");
         AddAccelerator(VirtualKey.S, VirtualKeyModifiers.Control, "item.save");
+        AddAccelerator(VirtualKey.R, VirtualKeyModifiers.Control, "emacs.isearch_backward");
         AddAccelerator(VirtualKey.M, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, "folder.new");
         AddAccelerator(VirtualKey.S, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, "sync.trigger");
         AddAccelerator(VirtualKey.T, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, "app.theme_studio");
@@ -199,15 +200,19 @@ public sealed partial class MainWindow : Window
         var accelerator = new KeyboardAccelerator { Key = key, Modifiers = modifiers };
         accelerator.Invoked += (_, args) =>
         {
-            if (string.Equals(commandId, "nav.close_tab", StringComparison.Ordinal)
-                && _store.KeymapMode == FfiKeymapMode.Emacs
-                && RootGrid.XamlRoot is not null
-                && FocusManager.GetFocusedElement(RootGrid.XamlRoot) is RichEditBox)
+            var isRichEditFocused = RootGrid.XamlRoot is not null
+                && FocusManager.GetFocusedElement(RootGrid.XamlRoot) is RichEditBox;
+            var resolved = WorkspaceCommandDispatcher.ResolveAcceleratorCommand(
+                commandId,
+                _store.KeymapMode,
+                isRichEditFocused,
+                _dialogOpen);
+            if (resolved is null)
             {
                 args.Handled = false;
                 return;
             }
-            args.Handled = _dispatcher.Execute(commandId);
+            args.Handled = _dispatcher.Execute(resolved);
         };
         RootGrid.KeyboardAccelerators.Add(accelerator);
     }
@@ -1246,7 +1251,7 @@ public sealed partial class MainWindow : Window
         DispatchToUiThread(() =>
         {
             RefreshFindReplaceBar();
-            if (e.PropertyName == nameof(EditorFindReplaceState.IsVisible) && _layout.FindReplace.IsVisible)
+            if (e.PropertyName == nameof(EditorFindReplaceState.FocusToken) && _layout.FindReplace.IsVisible)
             {
                 EditorFindTextBox.Focus(FocusState.Programmatic);
                 EditorFindTextBox.SelectAll();

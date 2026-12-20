@@ -48,6 +48,7 @@ public sealed class EditorFindReplaceState : INotifyPropertyChanged
     private int? _activeMatchIndex;
     private Utf16Range? _activeMatchRange;
     private int _revealToken;
+    private int _focusToken;
     private bool _suppressRefresh;
 
     internal EditorFindReplaceState(WorkspaceLayoutState layout)
@@ -143,6 +144,12 @@ public sealed class EditorFindReplaceState : INotifyPropertyChanged
         private set => SetField(ref _revealToken, value);
     }
 
+    public int FocusToken
+    {
+        get => _focusToken;
+        private set => SetField(ref _focusToken, value);
+    }
+
     public string MatchBadgeText
     {
         get
@@ -170,6 +177,7 @@ public sealed class EditorFindReplaceState : INotifyPropertyChanged
         {
             IsReplaceVisible = true;
         }
+        FocusToken = unchecked(_focusToken + 1);
         var revealBefore = _revealToken;
         RefreshMatches(syncSelection: !string.IsNullOrEmpty(_findText));
         if (_revealToken == revealBefore)

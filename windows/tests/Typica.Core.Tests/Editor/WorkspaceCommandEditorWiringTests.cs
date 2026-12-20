@@ -59,12 +59,18 @@ public sealed class WorkspaceCommandEditorWiringTests : IDisposable
         Assert.Contains("editor.toggle_split", ids);
         Assert.Contains("editor.find", ids);
         Assert.Contains("editor.replace", ids);
+        Assert.Contains("emacs.isearch_forward", ids);
+        Assert.Contains("emacs.isearch_backward", ids);
 
         Assert.Contains(CommandPaletteEngine.Filter(catalog, "revisions"), c => c.Id == "item.revisions");
         Assert.Contains(CommandPaletteEngine.Filter(catalog, "preview"), c => c.Id == "editor.toggle_preview");
         Assert.Contains(CommandPaletteEngine.Filter(catalog, "split"), c => c.Id == "editor.toggle_split");
         Assert.Contains(CommandPaletteEngine.Filter(catalog, "find"), c => c.Id == "editor.find");
         Assert.Contains(CommandPaletteEngine.Filter(catalog, "replace"), c => c.Id == "editor.replace");
+        Assert.Contains(CommandPaletteEngine.Filter(catalog, "isearch"), c => c.Id == "emacs.isearch_forward");
+        Assert.Contains(CommandPaletteEngine.Filter(catalog, "isearch"), c => c.Id == "emacs.isearch_backward");
+        Assert.Equal("Ctrl+S", catalog.Single(c => c.Id == "emacs.isearch_forward").ShortcutHint);
+        Assert.Equal("Ctrl+R", catalog.Single(c => c.Id == "emacs.isearch_backward").ShortcutHint);
     }
 
     [Fact]
@@ -657,5 +663,173 @@ public sealed class WorkspaceCommandEditorWiringTests : IDisposable
         Assert.Equal("alpha", crItemLfViewer.Substring(crSecondAlphaViewer.Start, crSecondAlphaViewer.Length));
         Assert.Equal(3, model.RevealDraftRange(layout.EditorSelectionStart, layout.EditorSelectionLength)?.RowIndex);
         Assert.False(store.HasUnsavedChanges);
+    }
+
+    [Fact]
+    public void EmacsIsearchForwardAndBackwardOpenFocusAdvanceAndFallback()
+    {
+        var (bridge, store, layout, dispatcher, focusCalls) = CreateWorkspace("emacs-isearch");
+        using var _ = bridge;
+
+        layout.OpenCommandPalette();
+        Assert.True(dispatcher.Execute("emacs.isearch_forward"));
+        Assert.False(layout.FindReplace.IsVisible);
+        Assert.False(layout.IsCommandPaletteOpen);
+        Assert.True(layout.IsSearchFocused);
+        Assert.Single(focusCalls);
+
+        layout.ClearTransientFocus();
+        Assert.True(dispatcher.Execute("emacs.isearch_backward"));
+        Assert.False(layout.FindReplace.IsVisible);
+        Assert.True(layout.IsSearchFocused);
+        Assert.Equal(2, focusCalls.Count);
+
+        var imageItem = store.CreateItem("Photo", string.Empty, FfiItemKind.Image);
+        Assert.NotNull(imageItem);
+        layout.ClearTransientFocus();
+        Assert.True(dispatcher.Execute("emacs.isearch_forward"));
+        Assert.False(layout.FindReplace.IsVisible);
+        Assert.True(layout.IsSearchFocused);
+        Assert.Equal(3, focusCalls.Count);
+
+        layout.ClearTransientFocus();
+        Assert.True(dispatcher.Execute("emacs.isearch_backward"));
+        Assert.False(layout.FindReplace.IsVisible);
+        Assert.True(layout.IsSearchFocused);
+        Assert.Equal(4, focusCalls.Count);
+
+        var note = store.CreateItem(
+            "Isearch Note",
+            "alpha mid alpha tail alpha",
+            FfiItemKind.Markdown);
+        Assert.NotNull(note);
+        layout.ClearTransientFocus();
+
+        var initialFocusToken = layout.FindReplace.FocusToken;
+        var initialRevealToken = layout.FindReplace.RevealToken;
+        layout.OpenCommandPalette();
+        Assert.True(dispatcher.Execute("emacs.isearch_forward"));
+        Assert.True(layout.FindReplace.IsVisible);
+        Assert.False(layout.FindReplace.IsReplaceVisible);
+        Assert.False(layout.IsCommandPaletteOpen);
+        Assert.False(layout.IsSearchFocused);
+        Assert.Equal(4, focusCalls.Count);
+        Assert.Equal(initialFocusToken + 1, layout.FindReplace.FocusToken);
+        Assert.Equal(initialRevealToken + 1, layout.FindReplace.RevealToken);
+
+        Assert.True(dispatcher.Execute("emacs.isearch_backward"));
+        Assert.True(layout.FindReplace.IsVisible);
+        Assert.False(layout.FindReplace.IsReplaceVisible);
+        Assert.Equal(initialFocusToken + 2, layout.FindReplace.FocusToken);
+        Assert.Equal(initialRevealToken + 2, layout.FindReplace.RevealToken);
+
+        layout.FindReplace.SetFindText("alpha");
+        Assert.Equal(3, layout.FindReplace.MatchCount);
+        Assert.Equal(0, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(0, 5), layout.FindReplace.ActiveMatchRange);
+
+        var focusTokenBeforeAdvance = layout.FindReplace.FocusToken;
+        var revealTokenBeforeAdvance = layout.FindReplace.RevealToken;
+        Assert.True(dispatcher.Execute("emacs.isearch_forward"));
+        Assert.Equal(1, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(10, 5), layout.FindReplace.ActiveMatchRange);
+        Assert.Equal(10, layout.EditorSelectionStart);
+        Assert.Equal(5, layout.EditorSelectionLength);
+        Assert.Equal(focusTokenBeforeAdvance, layout.FindReplace.FocusToken);
+        Assert.Equal(revealTokenBeforeAdvance + 1, layout.FindReplace.RevealToken);
+        Assert.False(layout.FindReplace.IsReplaceVisible);
+
+        Assert.True(dispatcher.Execute("emacs.isearch_forward"));
+        Assert.Equal(2, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(21, 5), layout.FindReplace.ActiveMatchRange);
+        Assert.Equal(focusTokenBeforeAdvance, layout.FindReplace.FocusToken);
+
+        Assert.True(dispatcher.Execute("emacs.isearch_forward"));
+        Assert.Equal(0, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(0, 5), layout.FindReplace.ActiveMatchRange);
+
+        Assert.True(dispatcher.Execute("emacs.isearch_backward"));
+        Assert.Equal(2, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(21, 5), layout.FindReplace.ActiveMatchRange);
+        Assert.Equal(21, layout.EditorSelectionStart);
+        Assert.Equal(5, layout.EditorSelectionLength);
+        Assert.Equal(focusTokenBeforeAdvance, layout.FindReplace.FocusToken);
+
+        Assert.True(dispatcher.Execute("emacs.isearch_backward"));
+        Assert.Equal(1, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(10, 5), layout.FindReplace.ActiveMatchRange);
+
+        layout.FindReplace.Close();
+        Assert.False(layout.FindReplace.IsVisible);
+        Assert.True(dispatcher.Execute("emacs.isearch_backward"));
+        Assert.True(layout.FindReplace.IsVisible);
+        Assert.False(layout.FindReplace.IsReplaceVisible);
+        Assert.Equal(focusTokenBeforeAdvance + 1, layout.FindReplace.FocusToken);
+        Assert.Equal(1, layout.FindReplace.ActiveMatchIndex);
+    }
+
+    [Fact]
+    public void EmacsIsearchVaultAndAppLockGuardsAndAcceleratorRouting()
+    {
+        var appLocked = false;
+        var (bridge, store, layout, dispatcher, focusCalls) = CreateWorkspace("emacs-isearch-locks", () => appLocked);
+        using var _ = bridge;
+
+        bridge.SetupVault("correct horse battery staple");
+        var vaultFolder = store.CreateFolder("Vault", isVault: true);
+        Assert.NotNull(vaultFolder);
+        var secret = store.CreateItem(
+            "Secret",
+            "secret needle secret",
+            FfiItemKind.Markdown,
+            folderId: vaultFolder.Id,
+            encrypt: true);
+        Assert.NotNull(secret);
+
+        Assert.True(dispatcher.Execute("emacs.isearch_forward"));
+        Assert.True(layout.FindReplace.IsVisible);
+        layout.FindReplace.SetFindText("needle");
+        Assert.Equal(1, layout.FindReplace.MatchCount);
+
+        Assert.True(dispatcher.Execute("app.lock_vault"));
+        Assert.True(store.IsVaultLockedScreenActive);
+        Assert.False(layout.FindReplace.IsVisible);
+
+        var focusTokenWhileVaultLocked = layout.FindReplace.FocusToken;
+        Assert.False(dispatcher.Execute("emacs.isearch_forward"));
+        Assert.False(dispatcher.Execute("emacs.isearch_backward"));
+        Assert.False(layout.FindReplace.IsVisible);
+        Assert.Equal(focusTokenWhileVaultLocked, layout.FindReplace.FocusToken);
+        Assert.Empty(focusCalls);
+
+        Assert.True(store.UnlockVault("correct horse battery staple"));
+        var plain = store.CreateItem("Plain", "plain needle", FfiItemKind.Markdown);
+        Assert.NotNull(plain);
+        Assert.True(dispatcher.Execute("emacs.isearch_forward"));
+        Assert.True(layout.FindReplace.IsVisible);
+        layout.FindReplace.SetFindText("needle");
+        Assert.Equal(1, layout.FindReplace.MatchCount);
+
+        appLocked = true;
+        var focusTokenWhileAppLocked = layout.FindReplace.FocusToken;
+        Assert.False(dispatcher.Execute("emacs.isearch_forward"));
+        Assert.False(dispatcher.Execute("emacs.isearch_backward"));
+        Assert.Equal(focusTokenWhileAppLocked, layout.FindReplace.FocusToken);
+        Assert.Empty(focusCalls);
+
+        Assert.Equal("item.save", WorkspaceCommandDispatcher.ResolveAcceleratorCommand("item.save", FfiKeymapMode.Default, false, false));
+        Assert.Equal("item.save", WorkspaceCommandDispatcher.ResolveAcceleratorCommand("item.save", FfiKeymapMode.Vim, true, false));
+        Assert.Null(WorkspaceCommandDispatcher.ResolveAcceleratorCommand("item.save", FfiKeymapMode.Emacs, true, false));
+        Assert.Null(WorkspaceCommandDispatcher.ResolveAcceleratorCommand("item.save", FfiKeymapMode.Emacs, false, true));
+        Assert.Equal("emacs.isearch_forward", WorkspaceCommandDispatcher.ResolveAcceleratorCommand("item.save", FfiKeymapMode.Emacs, false, false));
+
+        Assert.Null(WorkspaceCommandDispatcher.ResolveAcceleratorCommand("emacs.isearch_backward", FfiKeymapMode.Default, false, false));
+        Assert.Null(WorkspaceCommandDispatcher.ResolveAcceleratorCommand("emacs.isearch_backward", FfiKeymapMode.Vim, true, false));
+        Assert.Null(WorkspaceCommandDispatcher.ResolveAcceleratorCommand("emacs.isearch_backward", FfiKeymapMode.Emacs, true, false));
+        Assert.Null(WorkspaceCommandDispatcher.ResolveAcceleratorCommand("emacs.isearch_backward", FfiKeymapMode.Emacs, false, true));
+        Assert.Equal("emacs.isearch_backward", WorkspaceCommandDispatcher.ResolveAcceleratorCommand("emacs.isearch_backward", FfiKeymapMode.Emacs, false, false));
+
+        Assert.Null(WorkspaceCommandDispatcher.ResolveAcceleratorCommand("nav.close_tab", FfiKeymapMode.Emacs, true, false));
+        Assert.Equal("nav.close_tab", WorkspaceCommandDispatcher.ResolveAcceleratorCommand("nav.close_tab", FfiKeymapMode.Emacs, false, false));
     }
 }
