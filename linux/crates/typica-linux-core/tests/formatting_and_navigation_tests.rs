@@ -971,3 +971,86 @@ fn nav_search_focuses_search_reveals_collapsed_list_and_enforces_lock_guards() {
     ));
     assert!(!ws.layout().is_search_focused);
 }
+
+#[test]
+fn key_controller_override_and_disabled_sequence_queries_honor_context() {
+    use typica_keymap::{CommandInvocation, KeyCode, KeyEvent, KeymapMode, Modifiers};
+    use typica_linux_core::{
+        ImeCoordinator, InMemoryImeSwitcher, KeyController, OverrideSequenceResolution,
+    };
+
+    let switcher = Arc::new(InMemoryImeSwitcher::ascii_only("keyboard-us"));
+    let mut kc = KeyController::new(KeymapMode::Default, ImeCoordinator::new(switcher));
+    let meta_shift_f = KeyEvent::new(
+        KeyCode::Char('F'),
+        Modifiers {
+            shift: true,
+            meta: true,
+            ..Default::default()
+        },
+    );
+    let ctrl_shift_f = KeyEvent::new(
+        KeyCode::Char('F'),
+        Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        },
+    );
+    let alt_s = KeyEvent::new(KeyCode::Char('s'), Modifiers::ALT);
+
+    assert_eq!(
+        kc.resolve_override_sequence(&[meta_shift_f], true),
+        OverrideSequenceResolution::None
+    );
+    assert!(!kc.is_sequence_disabled(&[meta_shift_f], true));
+
+    kc.set_overrides_json(
+        r#"{"version":1,"imeAutoSwitch":true,"disabled":[{"keys":"Cmd+Shift+F","when":"editor"},{"keys":"Ctrl+Shift+F","when":"global"}],"global":[{"keys":"Alt+s","command":"nav.search"}],"presets":{}}"#,
+    )
+    .expect("valid overrides");
+
+    assert!(kc.is_sequence_disabled(&[meta_shift_f], true));
+    assert!(!kc.is_sequence_disabled(&[meta_shift_f], false));
+    assert_eq!(
+        kc.resolve_override_sequence(&[meta_shift_f], true),
+        OverrideSequenceResolution::Disabled
+    );
+    assert_eq!(
+        kc.resolve_override_sequence(&[meta_shift_f], false),
+        OverrideSequenceResolution::None
+    );
+
+    assert_eq!(
+        kc.resolve_override_sequence(&[ctrl_shift_f], true),
+        OverrideSequenceResolution::Disabled
+    );
+    assert_eq!(
+        kc.resolve_override_sequence(&[ctrl_shift_f], false),
+        OverrideSequenceResolution::Disabled
+    );
+
+    assert_eq!(
+        kc.resolve_override_sequence(&[alt_s], false),
+        OverrideSequenceResolution::Command(CommandInvocation::simple(CommandId::NavSearch))
+    );
+
+    kc.set_mode(KeymapMode::Emacs);
+    kc.set_overrides_json(
+        r#"{"version":1,"imeAutoSwitch":true,"disabled":[{"keys":"C-c s","when":"emacs"}],"global":[],"presets":{}}"#,
+    )
+    .expect("valid emacs overrides");
+    assert_eq!(
+        kc.resolve_override_sequence(&[KeyEvent::ctrl('c')], false),
+        OverrideSequenceResolution::None
+    );
+    assert_eq!(
+        kc.resolve_override_sequence(&[KeyEvent::ctrl('c'), KeyEvent::char('s')], false),
+        OverrideSequenceResolution::Disabled
+    );
+    kc.set_mode(KeymapMode::Default);
+    assert_eq!(
+        kc.resolve_override_sequence(&[KeyEvent::ctrl('c'), KeyEvent::char('s')], false),
+        OverrideSequenceResolution::None
+    );
+}
