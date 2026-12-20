@@ -2030,7 +2030,7 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
             IsEditorFocused = false;
         }
 
-        if (_isApplyingHistoryOrTabTransition)
+        if (_isApplyingHistoryOrTabTransition && !_isApplyingSplitPaneTransition)
         {
             TrimAdjacentTopHistoryMatchingCurrentSelection();
         }

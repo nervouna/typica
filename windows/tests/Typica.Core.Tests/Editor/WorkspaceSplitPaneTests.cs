@@ -175,6 +175,8 @@ public sealed class WorkspaceSplitPaneTests : IDisposable
         Assert.Equal(7, layout.EditorSelectionStart);
         Assert.Equal(2, layout.EditorSelectionLength);
         Assert.Equal(restoreBeforeOther1 + 3, layout.SelectionRestoreToken);
+        Assert.Equal(backBefore, layout.NavigationBackStack);
+        Assert.Equal(forwardBefore, layout.NavigationForwardStack);
 
         Assert.True(dispatcher.Execute("emacs.delete_other_windows"));
         Assert.Equal(WorkspaceSplitOrientation.None, layout.SplitOrientation);
@@ -183,6 +185,8 @@ public sealed class WorkspaceSplitPaneTests : IDisposable
         Assert.Equal(itemB.Item.Id, store.SelectedItemDetail?.Item.Id);
         Assert.Equal(itemB.Item.Id, layout.PrimaryPaneItemId);
         Assert.Null(layout.SecondaryPaneItemId);
+        Assert.Equal(backBefore, layout.NavigationBackStack);
+        Assert.Equal(forwardBefore, layout.NavigationForwardStack);
 
         Assert.False(dispatcher.Execute("emacs.other_window"));
         Assert.Equal(0, layout.ActiveSplitPaneIndex);
@@ -203,8 +207,12 @@ public sealed class WorkspaceSplitPaneTests : IDisposable
         Assert.True(dispatcher.FocusSplitPane(1));
         Assert.True(dispatcher.SelectItem(itemB.Item.Id));
         layout.SetEditorSelection(5, 1);
+        var backBeforeFocus = layout.NavigationBackStack.ToArray();
+        var forwardBeforeFocus = layout.NavigationForwardStack.ToArray();
         Assert.True(dispatcher.FocusSplitPane(0));
         Assert.Equal(itemA.Item.Id, layout.SelectedItemId);
+        Assert.Equal(backBeforeFocus, layout.NavigationBackStack);
+        Assert.Equal(forwardBeforeFocus, layout.NavigationForwardStack);
 
         var restoreBeforeClose = layout.SelectionRestoreToken;
         Assert.True(dispatcher.CloseSplitPane(0));
@@ -217,6 +225,20 @@ public sealed class WorkspaceSplitPaneTests : IDisposable
         Assert.Equal(5, layout.EditorSelectionStart);
         Assert.Equal(1, layout.EditorSelectionLength);
         Assert.Equal(restoreBeforeClose + 1, layout.SelectionRestoreToken);
+        Assert.Equal(backBeforeFocus, layout.NavigationBackStack);
+        Assert.Equal(forwardBeforeFocus, layout.NavigationForwardStack);
+
+        Assert.True(dispatcher.SplitWindowBelow());
+        Assert.True(dispatcher.FocusSplitPane(1));
+        Assert.True(dispatcher.SelectItem(itemA.Item.Id));
+        var backBeforeCloseActive = layout.NavigationBackStack.ToArray();
+        var forwardBeforeCloseActive = layout.NavigationForwardStack.ToArray();
+        Assert.True(dispatcher.CloseSplitPane(1));
+        Assert.Equal(WorkspaceSplitOrientation.None, layout.SplitOrientation);
+        Assert.Equal(0, layout.ActiveSplitPaneIndex);
+        Assert.Equal(itemB.Item.Id, layout.SelectedItemId);
+        Assert.Equal(backBeforeCloseActive, layout.NavigationBackStack);
+        Assert.Equal(forwardBeforeCloseActive, layout.NavigationForwardStack);
     }
 
     [Fact]
