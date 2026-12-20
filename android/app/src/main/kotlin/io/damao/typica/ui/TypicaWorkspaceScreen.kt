@@ -10,7 +10,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContract
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,9 +25,15 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Menu
@@ -37,6 +46,7 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -45,6 +55,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -67,6 +78,7 @@ import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
@@ -92,6 +104,7 @@ import io.damao.typica.state.AuthSectionTab
 import io.damao.typica.state.CompactRoute
 import io.damao.typica.state.PendingExportRequest
 import io.damao.typica.state.PendingRemoteKeymapOverrides
+import io.damao.typica.state.SplitPaneOrientation
 import io.damao.typica.state.TypicaWorkspaceState
 import io.damao.typica.state.WorkspacePaneFocus
 import io.damao.typica.state.WorkspaceUiState
@@ -107,6 +120,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.typica_ffi.FfiEncryptionMode
+import uniffi.typica_ffi.FfiItemKind
+import uniffi.typica_ffi.FfiKeymapMode
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -628,12 +643,12 @@ fun TypicaWorkspaceScreen(
                                 onPurgeTrash = workspaceState::purgeTrash,
                                 searchFocusRequester = searchFocusRequester,
                             )
-                            CompactRoute.EDITOR -> editorContent(
-                                state,
-                                Modifier
-                                    .fillMaxSize()
-                                    .focusRequester(editorFocusRequester)
-                                    .focusable(),
+                            CompactRoute.EDITOR -> WorkspaceEditorArea(
+                                state = state,
+                                workspaceState = workspaceState,
+                                editorContent = editorContent,
+                                editorFocusRequester = editorFocusRequester,
+                                modifier = Modifier.fillMaxSize(),
                             )
                             CompactRoute.GRAPH -> graphContent(state, Modifier.fillMaxSize())
                         }
@@ -703,12 +718,12 @@ fun TypicaWorkspaceScreen(
                             if (state.isGraphVisible) {
                                 graphContent(state, Modifier.weight(rightWeight))
                             } else {
-                                editorContent(
-                                    state,
-                                    Modifier
-                                        .weight(rightWeight)
-                                        .focusRequester(editorFocusRequester)
-                                        .focusable(),
+                                WorkspaceEditorArea(
+                                    state = state,
+                                    workspaceState = workspaceState,
+                                    editorContent = editorContent,
+                                    editorFocusRequester = editorFocusRequester,
+                                    modifier = Modifier.weight(rightWeight).fillMaxHeight(),
                                 )
                             }
                         }
@@ -767,12 +782,12 @@ fun TypicaWorkspaceScreen(
                             if (state.isGraphVisible) {
                                 graphContent(state, Modifier.weight(1f))
                             } else {
-                                editorContent(
-                                    state,
-                                    Modifier
-                                        .weight(1f)
-                                        .focusRequester(editorFocusRequester)
-                                        .focusable(),
+                                WorkspaceEditorArea(
+                                    state = state,
+                                    workspaceState = workspaceState,
+                                    editorContent = editorContent,
+                                    editorFocusRequester = editorFocusRequester,
+                                    modifier = Modifier.weight(1f).fillMaxHeight(),
                                 )
                             }
                             if (resolveInspectorPresentation(state) == InspectorPresentationMode.DOCKED) {
@@ -923,13 +938,428 @@ fun TypicaWorkspaceScreen(
     }
 }
 
+internal fun resolveRenderedSplitOrientation(
+    layoutMode: AdaptiveLayoutMode,
+    orientation: SplitPaneOrientation,
+): SplitPaneOrientation {
+    if (orientation == SplitPaneOrientation.NONE) {
+        return SplitPaneOrientation.NONE
+    }
+    if (layoutMode == AdaptiveLayoutMode.COMPACT && orientation == SplitPaneOrientation.RIGHT) {
+        return SplitPaneOrientation.BELOW
+    }
+    return orientation
+}
+
+@Composable
+private fun WorkspaceEditorArea(
+    state: WorkspaceUiState,
+    workspaceState: TypicaWorkspaceState,
+    editorContent: @Composable (WorkspaceUiState, Modifier) -> Unit,
+    editorFocusRequester: FocusRequester,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalTypicaColors.current
+    val renderedSplit = resolveRenderedSplitOrientation(state.layoutMode, state.splitPaneOrientation)
+    Column(modifier = modifier) {
+        if (state.openTabItemIds.isNotEmpty()) {
+            WorkspaceTabBar(
+                state = state,
+                workspaceState = workspaceState,
+            )
+        }
+        when (renderedSplit) {
+            SplitPaneOrientation.NONE -> {
+                editorContent(
+                    state,
+                    Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .focusRequester(editorFocusRequester)
+                        .focusable(),
+                )
+            }
+            SplitPaneOrientation.BELOW -> {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                ) {
+                    if (state.activeSplitPaneIndex == 0) {
+                        ActiveSplitPaneContainer(
+                            paneNumber = 1,
+                            colors = colors,
+                            onCloseSplit = workspaceState::deleteOtherWindows,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                        ) { paneModifier ->
+                            editorContent(
+                                state,
+                                paneModifier
+                                    .focusRequester(editorFocusRequester)
+                                    .focusable(),
+                            )
+                        }
+                        HorizontalDivider(color = colors.border)
+                        SecondarySplitPanePreview(
+                            paneNumber = 2,
+                            state = state,
+                            colors = colors,
+                            onActivatePane = workspaceState::otherWindow,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                        )
+                    } else {
+                        SecondarySplitPanePreview(
+                            paneNumber = 1,
+                            state = state,
+                            colors = colors,
+                            onActivatePane = workspaceState::otherWindow,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                        )
+                        HorizontalDivider(color = colors.border)
+                        ActiveSplitPaneContainer(
+                            paneNumber = 2,
+                            colors = colors,
+                            onCloseSplit = workspaceState::deleteOtherWindows,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                        ) { paneModifier ->
+                            editorContent(
+                                state,
+                                paneModifier
+                                    .focusRequester(editorFocusRequester)
+                                    .focusable(),
+                            )
+                        }
+                    }
+                }
+            }
+            SplitPaneOrientation.RIGHT -> {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                ) {
+                    if (state.activeSplitPaneIndex == 0) {
+                        ActiveSplitPaneContainer(
+                            paneNumber = 1,
+                            colors = colors,
+                            onCloseSplit = workspaceState::deleteOtherWindows,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                        ) { paneModifier ->
+                            editorContent(
+                                state,
+                                paneModifier
+                                    .focusRequester(editorFocusRequester)
+                                    .focusable(),
+                            )
+                        }
+                        VerticalDivider(color = colors.border)
+                        SecondarySplitPanePreview(
+                            paneNumber = 2,
+                            state = state,
+                            colors = colors,
+                            onActivatePane = workspaceState::otherWindow,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                        )
+                    } else {
+                        SecondarySplitPanePreview(
+                            paneNumber = 1,
+                            state = state,
+                            colors = colors,
+                            onActivatePane = workspaceState::otherWindow,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                        )
+                        VerticalDivider(color = colors.border)
+                        ActiveSplitPaneContainer(
+                            paneNumber = 2,
+                            colors = colors,
+                            onCloseSplit = workspaceState::deleteOtherWindows,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                        ) { paneModifier ->
+                            editorContent(
+                                state,
+                                paneModifier
+                                    .focusRequester(editorFocusRequester)
+                                    .focusable(),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WorkspaceTabBar(
+    state: WorkspaceUiState,
+    workspaceState: TypicaWorkspaceState,
+) {
+    val colors = LocalTypicaColors.current
+    Surface(
+        color = colors.bgSecondary,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                state.openTabItemIds.forEach { tabId ->
+                    val isActive = state.selectedItemId == tabId
+                    Surface(
+                        color = if (isActive) colors.bgElevated else colors.bgPrimary,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .border(
+                                width = 1.dp,
+                                color = if (isActive) colors.accent else colors.border,
+                                shape = RoundedCornerShape(8.dp),
+                            )
+                            .clickable { workspaceState.selectTab(tabId) },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = state.tabTitle(tabId),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (isActive) colors.fgPrimary else colors.fgSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.widthIn(max = 180.dp),
+                            )
+                            IconButton(
+                                onClick = { workspaceState.closeTab(tabId) },
+                                modifier = Modifier.size(22.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Close Tab",
+                                    tint = colors.fgMuted,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            HorizontalDivider(color = colors.border)
+        }
+    }
+}
+
+@Composable
+private fun ActiveSplitPaneContainer(
+    paneNumber: Int,
+    colors: TypicaColors,
+    onCloseSplit: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable (Modifier) -> Unit,
+) {
+    Column(modifier = modifier) {
+        Surface(
+            color = colors.bgSecondary,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "Pane $paneNumber · Active",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.accent,
+                )
+                TextButton(onClick = onCloseSplit) {
+                    Text("Single Pane")
+                }
+            }
+        }
+        HorizontalDivider(color = colors.accent)
+        content(Modifier.weight(1f).fillMaxWidth())
+    }
+}
+
+@Composable
+private fun SecondarySplitPanePreview(
+    paneNumber: Int,
+    state: WorkspaceUiState,
+    colors: TypicaColors,
+    onActivatePane: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val detail = state.secondaryPaneDetail
+    val isSameAsActive = detail != null && detail.item.id == state.selectedItemId
+    val displayTitle = when {
+        detail == null -> "Empty Pane"
+        detail.item.decryptionLocked -> "Locked Item"
+        isSameAsActive -> state.editorDraft.title.trim().ifEmpty { "Untitled" }
+        else -> detail.item.title.trim().ifEmpty { "Untitled" }
+    }
+    val displayBody = when {
+        detail == null -> ""
+        detail.item.decryptionLocked -> ""
+        isSameAsActive -> state.editorDraft.content
+        else -> detail.item.contentInline.orEmpty()
+    }
+    val useMonospace = detail != null && (
+        detail.item.kind == FfiItemKind.JSON ||
+            detail.item.kind == FfiItemKind.JSONL ||
+            detail.item.kind == FfiItemKind.XML ||
+            detail.item.kind == FfiItemKind.HTML
+        )
+    Column(
+        modifier = modifier
+            .background(colors.bgSecondary)
+            .clickable(onClick = onActivatePane),
+    ) {
+        Surface(
+            color = colors.bgSecondary,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "Pane $paneNumber · $displayTitle",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.fgSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onActivatePane) {
+                    Text("Switch")
+                }
+            }
+        }
+        HorizontalDivider(color = colors.border)
+        when {
+            detail == null -> {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "No item open in this pane. Tap to switch.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.fgMuted,
+                    )
+                }
+            }
+            detail.item.decryptionLocked -> {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = null,
+                            tint = colors.accent,
+                        )
+                        Text(
+                            text = "Privacy Vault item is locked.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.fgSecondary,
+                        )
+                    }
+                }
+            }
+            else -> {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = displayTitle,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.fgPrimary,
+                    )
+                    Text(
+                        text = "${detail.item.kind.name.lowercase()} · r${detail.item.revision}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.fgMuted,
+                    )
+                    if (displayBody.isNotEmpty()) {
+                        SelectionContainer {
+                            Text(
+                                text = displayBody,
+                                style = if (useMonospace) {
+                                    MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+                                } else {
+                                    MaterialTheme.typography.bodyMedium
+                                },
+                                color = colors.fgPrimary,
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = detail.item.mimeType ?: "Empty",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.fgMuted,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 internal fun handleWorkspaceShortcutKey(
     key: Key,
     isKeyDown: Boolean,
     isShortcutModifierPressed: Boolean,
     workspaceState: TypicaWorkspaceState,
+    isShiftPressed: Boolean = false,
+    isMetaPressed: Boolean = false,
 ): Boolean {
-    if (!isKeyDown || !isShortcutModifierPressed) {
+    if (!isKeyDown || !isShortcutModifierPressed || workspaceState.uiState.value.isAppLocked) {
         return false
     }
     return when (key) {
@@ -945,6 +1375,18 @@ internal fun handleWorkspaceShortcutKey(
             workspaceState.dispatchCommand("editor.replace")
             true
         }
+        Key.Tab -> {
+            workspaceState.dispatchCommand(if (isShiftPressed) "nav.prev_tab" else "nav.next_tab")
+            true
+        }
+        Key.W -> {
+            if (isMetaPressed || workspaceState.uiState.value.keymapMode == FfiKeymapMode.DEFAULT) {
+                workspaceState.dispatchCommand("nav.close_tab")
+                true
+            } else {
+                false
+            }
+        }
         else -> false
     }
 }
@@ -957,6 +1399,8 @@ internal fun handleWorkspaceShortcutKeyEvent(
     isKeyDown = keyEvent.type == KeyEventType.KeyDown,
     isShortcutModifierPressed = keyEvent.isCtrlPressed || keyEvent.isMetaPressed,
     workspaceState = workspaceState,
+    isShiftPressed = keyEvent.isShiftPressed,
+    isMetaPressed = keyEvent.isMetaPressed,
 )
 
 enum class InspectorPresentationMode {
