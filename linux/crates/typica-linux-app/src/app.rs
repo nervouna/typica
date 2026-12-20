@@ -568,6 +568,44 @@ fn resolve_window_capture_command(
     typica_linux_core::resolve_tab_navigation_shortcut(keyval, mods)
 }
 
+fn should_focus_find_entry_on_isearch(
+    was_visible: bool,
+    had_query: bool,
+    is_find_visible: bool,
+) -> bool {
+    is_find_visible && (!was_visible || !had_query)
+}
+
+fn resolve_window_emacs_isearch_command(
+    app_locked: bool,
+    has_visible_dialog: bool,
+    mode: KeymapMode,
+    editor_focused: bool,
+    code: typica_keymap::KeyCode,
+    mods: KeyModifiers,
+) -> Option<CommandId> {
+    if app_locked
+        || has_visible_dialog
+        || mode != KeymapMode::Emacs
+        || editor_focused
+        || !mods.ctrl
+        || mods.alt
+        || mods.meta
+        || mods.shift
+    {
+        return None;
+    }
+    match code {
+        typica_keymap::KeyCode::Char('s') | typica_keymap::KeyCode::Char('S') => {
+            Some(CommandId::EmacsIsearchForward)
+        }
+        typica_keymap::KeyCode::Char('r') | typica_keymap::KeyCode::Char('R') => {
+            Some(CommandId::EmacsIsearchBackward)
+        }
+        _ => None,
+    }
+}
+
 fn format_pin_button_label(pinned: bool) -> &'static str {
     if pinned { "Unpin" } else { "Pin" }
 }
@@ -4222,18 +4260,27 @@ impl AppContext {
                     }
                 }
             }
-            CommandId::EditorFind => {
-                let (res, focus_search, find_visible) = {
+            CommandId::EditorFind
+            | CommandId::EmacsIsearchForward
+            | CommandId::EmacsIsearchBackward => {
+                let (was_visible, had_query, res, focus_search, find_visible) = {
                     let mut guard = ctx.borrow_mut();
                     guard.sync_cursor_selection_from_active_buffer();
-                    let res = guard.workspace.dispatch_command(CommandId::EditorFind);
+                    let was_visible = guard.workspace.layout().find_replace.visible;
+                    let had_query = !guard.workspace.layout().find_replace.query.is_empty();
+                    let res = guard.workspace.dispatch_command_invocation(inv);
                     let focus_search = guard.workspace.layout().is_search_focused;
                     let find_visible = guard.workspace.layout().find_replace.visible;
-                    (res, focus_search, find_visible)
+                    (was_visible, had_query, res, focus_search, find_visible)
                 };
                 match res {
                     Ok(_) => {
-                        Self::sync_find_replace_ui(ctx, true, find_visible);
+                        let focus_find_entry = if inv.command == CommandId::EditorFind {
+                            find_visible
+                        } else {
+                            should_focus_find_entry_on_isearch(was_visible, had_query, find_visible)
+                        };
+                        Self::sync_find_replace_ui(ctx, true, focus_find_entry);
                         if focus_search {
                             let search_entry = ctx.borrow().search_entry.clone();
                             search_entry.grab_focus();
@@ -6408,8 +6455,26 @@ pub fn build_application() -> adw::Application {
                 }
                 let keyval = key.into_glib();
                 if let Some(ev) = typica_linux_core::translate_gdk_keyval(keyval, mods) {
-                    let is_default_mode =
-                        ctx_ref.borrow().key_controller.mode() == KeymapMode::Default;
+                    let (mode, editor_has_focus, has_visible_dialog) = {
+                        let guard = ctx_ref.borrow();
+                        (
+                            guard.key_controller.mode(),
+                            guard.editor_view.has_focus(),
+                            guard.window.visible_dialog().is_some(),
+                        )
+                    };
+                    if let Some(command) = resolve_window_emacs_isearch_command(
+                        false,
+                        has_visible_dialog,
+                        mode,
+                        editor_has_focus,
+                        ev.code,
+                        mods,
+                    ) {
+                        AppContext::dispatch_command(&ctx_ref, command);
+                        return glib::Propagation::Stop;
+                    }
+                    let is_default_mode = mode == KeymapMode::Default;
                     if ev.modifiers.ctrl && !ev.modifiers.alt && !ev.modifiers.meta {
                         if !ev.modifiers.shift {
                             match ev.code {
@@ -7522,6 +7587,79 @@ mod tests {
         );
         assert_eq!(
             resolve_window_capture_command(false, false, 0x006b, ctrl),
+            None
+        );
+
+        assert!(should_focus_find_entry_on_isearch(false, false, true));
+        assert!(should_focus_find_entry_on_isearch(false, true, true));
+        assert!(should_focus_find_entry_on_isearch(true, false, true));
+        assert!(!should_focus_find_entry_on_isearch(true, true, true));
+        assert!(!should_focus_find_entry_on_isearch(false, false, false));
+
+        assert_eq!(
+            resolve_window_emacs_isearch_command(
+                false,
+                false,
+                KeymapMode::Emacs,
+                false,
+                typica_keymap::KeyCode::Char('s'),
+                ctrl,
+            ),
+            Some(CommandId::EmacsIsearchForward)
+        );
+        assert_eq!(
+            resolve_window_emacs_isearch_command(
+                false,
+                false,
+                KeymapMode::Emacs,
+                false,
+                typica_keymap::KeyCode::Char('r'),
+                ctrl,
+            ),
+            Some(CommandId::EmacsIsearchBackward)
+        );
+        assert_eq!(
+            resolve_window_emacs_isearch_command(
+                false,
+                false,
+                KeymapMode::Emacs,
+                true,
+                typica_keymap::KeyCode::Char('s'),
+                ctrl,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_window_emacs_isearch_command(
+                false,
+                false,
+                KeymapMode::Default,
+                false,
+                typica_keymap::KeyCode::Char('s'),
+                ctrl,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_window_emacs_isearch_command(
+                true,
+                false,
+                KeymapMode::Emacs,
+                false,
+                typica_keymap::KeyCode::Char('s'),
+                ctrl,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_window_emacs_isearch_command(
+                false,
+                true,
+                KeymapMode::Emacs,
+                false,
+                typica_keymap::KeyCode::Char('r'),
+                ctrl,
+            ),
             None
         );
     }

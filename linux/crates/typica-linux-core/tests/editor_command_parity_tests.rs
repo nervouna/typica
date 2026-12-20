@@ -1,9 +1,10 @@
 use std::sync::Arc;
 use tempfile::TempDir;
-use typica_keymap::CommandId;
+use typica_keymap::{CommandId, KeyCode, KeyEvent, KeymapMode, Modifiers};
 use typica_linux_core::{
-    EditorMatchRange, EditorPresentationMode, InMemoryKeyring, LinuxCoreError, LinuxItemCreate,
-    LinuxWorkspaceState, SaveDraftOutcome, SecretKeyring, TextBufferEdit,
+    EditorMatchRange, EditorPresentationMode, ImeCoordinator, InMemoryImeSwitcher, InMemoryKeyring,
+    KeyController, LinuxCoreError, LinuxItemCreate, LinuxWorkspaceState, SaveDraftOutcome,
+    SecretKeyring, TextBufferEdit, lookup_command, rank_commands,
 };
 use typica_model::ItemKind;
 
@@ -640,4 +641,283 @@ fn replace_records_undoable_char_edits_and_closed_find_navigates_matches() {
         ws.layout().draft.content_draft,
         "{\"a\":\"你好bar\",\"b\":\"bar\",\"c\":\"bar\"}"
     );
+}
+
+#[test]
+fn emacs_isearch_forward_and_backward_state_transitions_and_discovery() {
+    for (id, expected) in [
+        ("emacs.isearch_forward", CommandId::EmacsIsearchForward),
+        ("emacs.isearch_backward", CommandId::EmacsIsearchBackward),
+    ] {
+        assert_eq!(lookup_command(id).map(|d| d.id), Some(expected));
+        assert_eq!(id.parse::<CommandId>().ok(), Some(expected));
+        assert!(
+            rank_commands(id)
+                .iter()
+                .any(|m| m.descriptor.id == expected)
+        );
+    }
+    assert!(
+        rank_commands("isearch forward")
+            .iter()
+            .any(|m| m.descriptor.id == CommandId::EmacsIsearchForward)
+    );
+    assert!(
+        rank_commands("isearch backward")
+            .iter()
+            .any(|m| m.descriptor.id == CommandId::EmacsIsearchBackward)
+    );
+
+    let switcher = Arc::new(InMemoryImeSwitcher::ascii_only("keyboard-us"));
+    let mut kc = KeyController::new(KeymapMode::Emacs, ImeCoordinator::new(switcher));
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    let forward_ev = kc.handle_key(KeyEvent::new(KeyCode::Char('s'), ctrl));
+    assert_eq!(forward_ev.commands.len(), 1);
+    assert_eq!(
+        forward_ev.commands[0].command,
+        CommandId::EmacsIsearchForward
+    );
+    let backward_ev = kc.handle_key(KeyEvent::new(KeyCode::Char('r'), ctrl));
+    assert_eq!(backward_ev.commands.len(), 1);
+    assert_eq!(
+        backward_ev.commands[0].command,
+        CommandId::EmacsIsearchBackward
+    );
+    let prefix_ev = kc.handle_key(KeyEvent::new(KeyCode::Char('x'), ctrl));
+    assert!(prefix_ev.consumed);
+    let save_ev = kc.handle_key(KeyEvent::new(KeyCode::Char('s'), ctrl));
+    assert_eq!(save_ev.commands.len(), 1);
+    assert_eq!(save_ev.commands[0].command, CommandId::EmacsSaveBuffer);
+
+    let (_dir, mut ws) = make_workspace();
+    let note = ws
+        .create_item(LinuxItemCreate {
+            title: "Isearch Note".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("alpha beta alpha gamma alpha".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: false,
+        })
+        .expect("create note");
+    ws.select_item(Some(&note.item.id)).expect("select note");
+    assert!(!ws.layout().find_replace.visible);
+    assert!(!ws.layout().draft.is_dirty());
+
+    ws.layout_mut().open_command_palette();
+    let initial_token = ws.layout().find_replace.reveal_token;
+    assert!(
+        ws.dispatch_command(CommandId::EmacsIsearchForward)
+            .expect("open find forward")
+    );
+    assert!(ws.layout().find_replace.visible);
+    assert!(!ws.layout().find_replace.replace_visible);
+    assert!(!ws.layout().is_search_focused);
+    assert!(!ws.layout().is_command_palette_open);
+    assert!(ws.layout().find_replace.reveal_token > initial_token);
+
+    let empty_token = ws.layout().find_replace.reveal_token;
+    assert!(
+        ws.dispatch_command(CommandId::EmacsIsearchBackward)
+            .expect("keep find open when query empty")
+    );
+    assert!(ws.layout().find_replace.visible);
+    assert!(ws.layout().find_replace.query.is_empty());
+    assert!(ws.layout().find_replace.reveal_token > empty_token);
+
+    ws.layout_mut().update_editor_find_query("alpha");
+    assert_eq!(ws.layout().find_replace.matches.len(), 3);
+    assert_eq!(ws.layout().find_replace.active_match_index, Some(0));
+
+    assert!(
+        ws.dispatch_command(CommandId::EmacsIsearchForward)
+            .expect("advance to match 1")
+    );
+    assert_eq!(ws.layout().find_replace.active_match_index, Some(1));
+    assert_eq!(ws.layout().editor_cursor_offset, 11);
+    assert_eq!(ws.layout().editor_selection_len, 5);
+
+    assert!(
+        ws.dispatch_command(CommandId::EmacsIsearchForward)
+            .expect("advance to match 2")
+    );
+    assert_eq!(ws.layout().find_replace.active_match_index, Some(2));
+    assert_eq!(ws.layout().editor_cursor_offset, 23);
+
+    assert!(
+        ws.dispatch_command(CommandId::EmacsIsearchForward)
+            .expect("wrap forward to match 0")
+    );
+    assert_eq!(ws.layout().find_replace.active_match_index, Some(0));
+    assert_eq!(ws.layout().editor_cursor_offset, 0);
+
+    assert!(
+        ws.dispatch_command(CommandId::EmacsIsearchBackward)
+            .expect("wrap backward to match 2")
+    );
+    assert_eq!(ws.layout().find_replace.active_match_index, Some(2));
+    assert_eq!(ws.layout().editor_cursor_offset, 23);
+
+    assert!(
+        ws.dispatch_command(CommandId::EmacsIsearchBackward)
+            .expect("move backward to match 1")
+    );
+    assert_eq!(ws.layout().find_replace.active_match_index, Some(1));
+    assert_eq!(ws.layout().editor_cursor_offset, 11);
+
+    ws.layout_mut().close_editor_find();
+    assert!(!ws.layout().find_replace.visible);
+    assert_eq!(ws.layout().find_replace.query, "alpha");
+    assert!(
+        ws.dispatch_command(CommandId::EmacsIsearchForward)
+            .expect("reopen find bar when hidden even with query")
+    );
+    assert!(ws.layout().find_replace.visible);
+    assert_eq!(ws.layout().find_replace.active_match_index, Some(1));
+
+    assert!(
+        ws.dispatch_command(CommandId::EmacsIsearchForward)
+            .expect("advance after reopened")
+    );
+    assert_eq!(ws.layout().find_replace.active_match_index, Some(2));
+
+    ws.layout_mut().update_editor_find_query("missing");
+    assert!(ws.layout().find_replace.matches.is_empty());
+    assert!(
+        ws.dispatch_command(CommandId::EmacsIsearchForward)
+            .expect("no-op forward on zero matches")
+    );
+    assert!(
+        ws.dispatch_command(CommandId::EmacsIsearchBackward)
+            .expect("no-op backward on zero matches")
+    );
+    assert!(ws.layout().find_replace.active_match_index.is_none());
+    assert!(!ws.layout().draft.is_dirty());
+}
+
+#[test]
+fn emacs_isearch_non_findable_fallback_and_lock_guards() {
+    let (_dir, mut ws) = make_workspace();
+
+    ws.layout_mut().open_command_palette();
+    assert!(
+        ws.dispatch_command(CommandId::EmacsIsearchForward)
+            .expect("isearch forward with no selection")
+    );
+    assert!(!ws.layout().find_replace.visible);
+    assert!(ws.layout().is_search_focused);
+    assert!(!ws.layout().is_command_palette_open);
+
+    ws.layout_mut().is_search_focused = false;
+    assert!(
+        ws.dispatch_command(CommandId::EmacsIsearchBackward)
+            .expect("isearch backward with no selection")
+    );
+    assert!(!ws.layout().find_replace.visible);
+    assert!(ws.layout().is_search_focused);
+
+    let image_item = ws
+        .create_item(LinuxItemCreate {
+            title: "Diagram".to_string(),
+            kind: ItemKind::Image,
+            content_inline: Some("diagram caption".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: false,
+        })
+        .expect("create image");
+    ws.select_item(Some(&image_item.item.id))
+        .expect("select image");
+
+    ws.layout_mut().is_search_focused = false;
+    assert!(
+        ws.dispatch_command(CommandId::EmacsIsearchForward)
+            .expect("isearch forward on image")
+    );
+    assert!(!ws.layout().find_replace.visible);
+    assert!(ws.layout().is_search_focused);
+
+    ws.layout_mut().is_search_focused = false;
+    assert!(
+        ws.dispatch_command(CommandId::EmacsIsearchBackward)
+            .expect("isearch backward on image")
+    );
+    assert!(!ws.layout().find_replace.visible);
+    assert!(ws.layout().is_search_focused);
+
+    ws.setup_vault("correct horse battery staple")
+        .expect("setup vault");
+    let vault_folder = ws.create_folder("Vault", None, true).expect("vault folder");
+    let secret = ws
+        .create_item(LinuxItemCreate {
+            title: "Vault Isearch".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("secret needle secret".to_string()),
+            folder_id: Some(vault_folder.id),
+            pinned: false,
+            tag_names: vec![],
+            encrypt: true,
+        })
+        .expect("create secret");
+    ws.select_item(Some(&secret.item.id))
+        .expect("select secret");
+    ws.layout_mut().is_search_focused = false;
+    assert!(
+        ws.dispatch_command(CommandId::EmacsIsearchForward)
+            .expect("open isearch on unlocked vault item")
+    );
+    ws.layout_mut().update_editor_find_query("needle");
+    assert!(ws.layout().find_replace.visible);
+    assert_eq!(ws.layout().find_replace.matches.len(), 1);
+
+    ws.lock_vault().expect("lock vault");
+    assert!(ws.layout().draft.locked);
+    assert!(!ws.layout().find_replace.visible);
+    ws.layout_mut().is_search_focused = false;
+
+    assert!(
+        ws.dispatch_command(CommandId::EmacsIsearchForward)
+            .expect("isearch forward guarded while vault locked")
+    );
+    assert!(!ws.layout().find_replace.visible);
+    assert!(ws.layout().is_search_focused);
+    assert!(ws.layout().find_replace.matches.is_empty());
+
+    ws.layout_mut().is_search_focused = false;
+    assert!(
+        ws.dispatch_command(CommandId::EmacsIsearchBackward)
+            .expect("isearch backward guarded while vault locked")
+    );
+    assert!(!ws.layout().find_replace.visible);
+    assert!(ws.layout().is_search_focused);
+    assert!(!ws.layout().draft.is_dirty());
+
+    ws.unlock_vault("correct horse battery staple")
+        .expect("unlock vault");
+    ws.layout_mut().is_search_focused = false;
+    assert!(
+        ws.dispatch_command(CommandId::EmacsIsearchForward)
+            .expect("isearch forward after vault unlock")
+    );
+    assert!(ws.layout().find_replace.visible);
+    assert!(!ws.layout().is_search_focused);
+    assert_eq!(ws.layout().find_replace.matches.len(), 1);
+
+    ws.set_local_pin("4321").expect("set pin");
+    ws.lock_app().expect("lock app");
+    assert!(!ws.layout().find_replace.visible);
+    assert!(ws.layout().find_replace.query.is_empty());
+    assert!(matches!(
+        ws.dispatch_command(CommandId::EmacsIsearchForward),
+        Err(LinuxCoreError::Auth(_))
+    ));
+    assert!(matches!(
+        ws.dispatch_command(CommandId::EmacsIsearchBackward),
+        Err(LinuxCoreError::Auth(_))
+    ));
 }
