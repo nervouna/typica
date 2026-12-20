@@ -319,6 +319,15 @@ public sealed class HtmlViewerControl : UserControl, ITypicaItemViewerControl
         }
     }
 
+    public void RestoreSelection(int start, int length)
+    {
+        if (_modeCombo.SelectedIndex == 0 && start == 0 && length == 0)
+        {
+            return;
+        }
+        RevealSelection(start, length);
+    }
+
     public bool FocusEditor()
     {
         if (_modeCombo.SelectedIndex == 0)
@@ -698,6 +707,15 @@ public sealed class JsonlViewerControl : UserControl, ITypicaItemViewerControl
         {
             _syncing = false;
         }
+    }
+
+    public void RestoreSelection(int start, int length)
+    {
+        if (_isFileBacked || (_modeCombo.SelectedIndex == 0 && start == 0 && length == 0))
+        {
+            return;
+        }
+        RevealSelection(start, length);
     }
 
     public bool FocusEditor()

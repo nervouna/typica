@@ -472,6 +472,12 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        if (e.PropertyName == nameof(WorkspaceLayoutState.SelectionRestoreToken))
+        {
+            ApplyRestoredEditorSelection();
+            return;
+        }
+
         if (e.PropertyName is nameof(WorkspaceLayoutState.EditorPresentationMode))
         {
             ContentViewerHost.SetMarkdownPresentationMode(_layout.EditorPresentationMode);
@@ -1029,6 +1035,10 @@ public sealed partial class MainWindow : Window
 
     private void RefreshSplitPanes()
     {
+        InactiveViewerHost.IsEnabled = false;
+        InactiveViewerHost.IsTabStop = false;
+        InactiveViewerHost.IsHitTestVisible = false;
+
         if (IsContentProtected || _layout.SplitOrientation == WorkspaceSplitOrientation.None)
         {
             InactiveViewerHost.Clear();
@@ -1256,6 +1266,43 @@ public sealed partial class MainWindow : Window
                 }
             }
         });
+    }
+
+    private void ApplyRestoredEditorSelection()
+    {
+        if (IsContentProtected || _store.SelectedItemDetail is not { } detail)
+        {
+            return;
+        }
+
+        if (detail.Item.DeletedAt is not null || detail.Item.DecryptionLocked)
+        {
+            return;
+        }
+
+        if (!ContentViewerHost.IsDisplayingItem(detail.Item.Id, detail.Item.Kind))
+        {
+            var wasSyncing = _isSyncingUi;
+            _isSyncingUi = true;
+            try
+            {
+                ContentViewerHost.DisplayItem(detail, _store.DraftContent, _bridge, OnViewerDraftChanged);
+            }
+            finally
+            {
+                _isSyncingUi = wasSyncing;
+            }
+        }
+
+        _isRevealingSelection = true;
+        try
+        {
+            ContentViewerHost.RestoreSelection(_layout.EditorSelectionStart, _layout.EditorSelectionLength);
+        }
+        finally
+        {
+            _isRevealingSelection = false;
+        }
     }
 
     private void OnViewerSelectionChanged(int start, int length)

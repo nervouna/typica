@@ -669,7 +669,11 @@
                             </Grid>
 
                             <Grid Grid.Row="1">
-                                <viewers:ViewerHostControl x:Name="InactiveViewerHost" />
+                                <viewers:ViewerHostControl
+                                    x:Name="InactiveViewerHost"
+                                    IsEnabled="False"
+                                    IsTabStop="False"
+                                    IsHitTestVisible="False" />
                                 <TextBlock
                                     x:Name="InactivePaneEmptyText"
                                     HorizontalAlignment="Center"

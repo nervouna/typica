@@ -112,12 +112,14 @@ public sealed class WorkspaceSplitPaneTests : IDisposable
         Assert.Equal(itemA.Item.Id, layout.SecondaryPaneItemId);
 
         layout.SetEditorSelection(4, 1);
+        var restoreBeforeOther1 = layout.SelectionRestoreToken;
         Assert.True(dispatcher.Execute("emacs.other_window"));
         Assert.Equal(1, layout.ActiveSplitPaneIndex);
         Assert.Equal(itemA.Item.Id, layout.SelectedItemId);
         Assert.Equal(itemA.Item.Id, store.SelectedItemDetail?.Item.Id);
         Assert.Equal(2, layout.EditorSelectionStart);
         Assert.Equal(3, layout.EditorSelectionLength);
+        Assert.Equal(restoreBeforeOther1 + 1, layout.SelectionRestoreToken);
 
         Assert.True(dispatcher.SelectItem(itemB.Item.Id));
         Assert.Equal(1, layout.ActiveSplitPaneIndex);
@@ -125,10 +127,26 @@ public sealed class WorkspaceSplitPaneTests : IDisposable
         Assert.Equal(itemB.Item.Id, store.SelectedItemDetail?.Item.Id);
         Assert.Equal(itemA.Item.Id, layout.PrimaryPaneItemId);
         Assert.Equal(itemB.Item.Id, layout.SecondaryPaneItemId);
+        Assert.Equal(restoreBeforeOther1 + 1, layout.SelectionRestoreToken);
 
         store.UpdateDraft("Beta", "Body B edited in secondary pane");
+        layout.SetEditorSelection(7, 2);
+        Assert.Equal(restoreBeforeOther1 + 1, layout.SelectionRestoreToken);
         var backBefore = layout.NavigationBackStack.ToArray();
         var forwardBefore = layout.NavigationForwardStack.ToArray();
+
+        string? selectedIdAtRestore = null;
+        int restoredStartSeen = -1;
+        int restoredLengthSeen = -1;
+        layout.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(WorkspaceLayoutState.SelectionRestoreToken))
+            {
+                selectedIdAtRestore = store.SelectedItemDetail?.Item.Id;
+                restoredStartSeen = layout.EditorSelectionStart;
+                restoredLengthSeen = layout.EditorSelectionLength;
+            }
+        };
 
         Assert.True(dispatcher.Execute("emacs.other_window"));
         Assert.Equal(0, layout.ActiveSplitPaneIndex);
@@ -138,6 +156,10 @@ public sealed class WorkspaceSplitPaneTests : IDisposable
         Assert.Equal(itemB.Item.Id, layout.SecondaryPaneItemId);
         Assert.Equal(4, layout.EditorSelectionStart);
         Assert.Equal(1, layout.EditorSelectionLength);
+        Assert.Equal(restoreBeforeOther1 + 2, layout.SelectionRestoreToken);
+        Assert.Equal(itemA.Item.Id, selectedIdAtRestore);
+        Assert.Equal(4, restoredStartSeen);
+        Assert.Equal(1, restoredLengthSeen);
         Assert.Equal("Body B edited in secondary pane", bridge.GetItem(itemB.Item.Id)?.Item.ContentInline);
         Assert.Equal(backBefore, layout.NavigationBackStack);
         Assert.Equal(forwardBefore, layout.NavigationForwardStack);
@@ -150,6 +172,9 @@ public sealed class WorkspaceSplitPaneTests : IDisposable
         Assert.True(dispatcher.Execute("emacs.other_window"));
         Assert.Equal(1, layout.ActiveSplitPaneIndex);
         Assert.Equal(itemB.Item.Id, layout.SelectedItemId);
+        Assert.Equal(7, layout.EditorSelectionStart);
+        Assert.Equal(2, layout.EditorSelectionLength);
+        Assert.Equal(restoreBeforeOther1 + 3, layout.SelectionRestoreToken);
 
         Assert.True(dispatcher.Execute("emacs.delete_other_windows"));
         Assert.Equal(WorkspaceSplitOrientation.None, layout.SplitOrientation);
@@ -177,9 +202,11 @@ public sealed class WorkspaceSplitPaneTests : IDisposable
         Assert.True(dispatcher.SplitWindowRight());
         Assert.True(dispatcher.FocusSplitPane(1));
         Assert.True(dispatcher.SelectItem(itemB.Item.Id));
+        layout.SetEditorSelection(5, 1);
         Assert.True(dispatcher.FocusSplitPane(0));
         Assert.Equal(itemA.Item.Id, layout.SelectedItemId);
 
+        var restoreBeforeClose = layout.SelectionRestoreToken;
         Assert.True(dispatcher.CloseSplitPane(0));
         Assert.Equal(WorkspaceSplitOrientation.None, layout.SplitOrientation);
         Assert.Equal(0, layout.ActiveSplitPaneIndex);
@@ -187,6 +214,9 @@ public sealed class WorkspaceSplitPaneTests : IDisposable
         Assert.Equal(itemB.Item.Id, store.SelectedItemDetail?.Item.Id);
         Assert.Equal(itemB.Item.Id, layout.PrimaryPaneItemId);
         Assert.Null(layout.SecondaryPaneItemId);
+        Assert.Equal(5, layout.EditorSelectionStart);
+        Assert.Equal(1, layout.EditorSelectionLength);
+        Assert.Equal(restoreBeforeClose + 1, layout.SelectionRestoreToken);
     }
 
     [Fact]

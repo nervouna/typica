@@ -581,6 +581,7 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
     private string? _selectedItemId;
     private WorkspacePaneFocus? _focusedPane;
     private int _focusRequestToken;
+    private int _selectionRestoreToken;
     private bool _isEditorFocused;
     private bool _isSearchFocused;
     private EditorPresentationMode _editorPresentationMode = EditorPresentationMode.LivePreview;
@@ -780,6 +781,12 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
     {
         get => _focusRequestToken;
         private set => SetField(ref _focusRequestToken, value);
+    }
+
+    public int SelectionRestoreToken
+    {
+        get => _selectionRestoreToken;
+        private set => SetField(ref _selectionRestoreToken, value);
     }
 
     public bool IsEditorFocused
@@ -1613,6 +1620,7 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
         {
             SetEditorSelection(0, 0);
         }
+        SelectionRestoreToken = unchecked(_selectionRestoreToken + 1);
     }
 
     private void FocusActiveEditorPane()
