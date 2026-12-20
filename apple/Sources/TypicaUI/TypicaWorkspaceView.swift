@@ -1133,7 +1133,7 @@ public struct TypicaWorkspaceView: View {
     private var detailBodyContent: some View {
         switch layout.splitOrientation {
         case .none:
-            activePaneBodyContent
+            paneBodyContent(paneIndex: nil)
         case .horizontal:
             HStack(spacing: 0) {
                 splitPaneContainer(paneIndex: 0)
@@ -1151,27 +1151,61 @@ public struct TypicaWorkspaceView: View {
         }
     }
 
+    private var activeDetailNavigationTitle: String {
+        guard let detail = store.selectedItemDetail else {
+            return ""
+        }
+        if detail.item.decryptionLocked {
+            return detail.item.title
+        }
+        return detail.item.title.isEmpty ? "Untitled" : detail.item.title
+    }
+
+    private func resolvePaneDetail(paneIndex: Int?, isActive: Bool) -> WorkspaceItemDetail? {
+        if isActive {
+            return store.selectedItemDetail
+        }
+        guard let paneIndex else {
+            return store.selectedItemDetail
+        }
+        let targetId = paneIndex == 0 ? layout.primaryPaneItemId : layout.secondaryPaneItemId
+        guard let targetId else {
+            return nil
+        }
+        return resolveSecondaryPaneDetail(itemId: targetId)
+    }
+
     @ViewBuilder
-    private var activePaneBodyContent: some View {
-        if let detail = store.selectedItemDetail {
-            if detail.item.deletedAt != nil {
-                trashedItemBanner(detail: detail)
+    private func paneBodyContent(paneIndex: Int?) -> some View {
+        let isActive = paneIndex == nil || layout.activeSplitPaneIndex == paneIndex
+        if let detail = resolvePaneDetail(paneIndex: paneIndex, isActive: isActive) {
+            let isLocked = detail.item.decryptionLocked
+                || (!isActive && store.isItemVaultIsolated(detail.item) && !store.vaultUnlocked)
+            VStack(spacing: 0) {
+                if detail.item.deletedAt != nil {
+                    trashedItemBanner(detail: detail)
+                }
+                if isLocked {
+                    ContentUnavailableView(
+                        "Item Locked",
+                        systemImage: "lock.fill",
+                        description: Text("Unlock the vault to view and edit this encrypted item.")
+                    )
+                } else {
+                    itemEditorContent(detail: detail, paneIndex: paneIndex, isActive: isActive)
+                }
             }
-            if detail.item.decryptionLocked {
-                ContentUnavailableView(
-                    "Item Locked",
-                    systemImage: "lock.fill",
-                    description: Text("Unlock the vault to view and edit this encrypted item.")
-                )
-                .navigationTitle(detail.item.title)
-            } else {
-                selectedItemEditorContent(detail: detail)
-            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .navigationTitle(isActive ? activeDetailNavigationTitle : "")
         } else {
             ContentUnavailableView(
                 "No Item Selected",
                 systemImage: "doc.text",
-                description: Text("Select an item or press Cmd+K to open the Command Palette.")
+                description: Text(
+                    isActive
+                        ? "Select an item or press Cmd+K to open the Command Palette."
+                        : "Click this pane and select an item to view it here."
+                )
             )
         }
     }
@@ -1181,22 +1215,19 @@ public struct TypicaWorkspaceView: View {
         return VStack(spacing: 0) {
             splitPaneHeader(paneIndex: paneIndex, isActive: isActive)
             Divider()
-            Group {
-                if isActive {
-                    activePaneBodyContent
-                } else {
-                    inactiveSplitPaneBody(paneIndex: paneIndex)
-                        .allowsHitTesting(false)
-                        .overlay {
-                            Color.clear
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    _ = dispatcher.focusSplitPane(index: paneIndex)
-                                }
-                        }
+            paneBodyContent(paneIndex: paneIndex)
+                .id("split-pane-body-\(paneIndex)")
+                .allowsHitTesting(isActive)
+                .overlay {
+                    if !isActive {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                _ = dispatcher.focusSplitPane(index: paneIndex)
+                            }
+                    }
                 }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay(
@@ -1318,89 +1349,135 @@ public struct TypicaWorkspaceView: View {
         return detail
     }
 
-    @ViewBuilder
-    private func inactiveSplitPaneBody(paneIndex: Int) -> some View {
-        let targetId = paneIndex == 0 ? layout.primaryPaneItemId : layout.secondaryPaneItemId
-        if let targetId,
-           let detail = resolveSecondaryPaneDetail(itemId: targetId) {
-            VStack(spacing: 0) {
-                if detail.item.deletedAt != nil {
-                    trashedItemBanner(detail: detail)
+    private func paneTitleBinding(paneIndex: Int?, detail: WorkspaceItemDetail) -> Binding<String> {
+        guard let paneIndex else {
+            return $layout.editorTitleDraft
+        }
+        let fallback = detail.item.title
+        return Binding(
+            get: {
+                if layout.activeSplitPaneIndex == paneIndex {
+                    return layout.editorTitleDraft
                 }
-                if detail.item.decryptionLocked
-                    || (store.isItemVaultIsolated(detail.item) && !store.vaultUnlocked) {
-                    ContentUnavailableView(
-                        "Item Locked",
-                        systemImage: "lock.fill",
-                        description: Text("Unlock the vault to view and edit this encrypted item.")
-                    )
-                } else {
-                    inactiveSplitPaneEditorContent(detail: detail, paneIndex: paneIndex)
+                let targetId = paneIndex == 0 ? layout.primaryPaneItemId : layout.secondaryPaneItemId
+                if let targetId {
+                    if targetId == layout.selectedItemId && !layout.editorDraftLocked {
+                        return layout.editorTitleDraft
+                    }
+                    if let resolved = resolveSecondaryPaneDetail(itemId: targetId) {
+                        return resolved.item.title
+                    }
+                }
+                return fallback
+            },
+            set: { updated in
+                guard layout.activeSplitPaneIndex == paneIndex else {
+                    return
+                }
+                if layout.editorTitleDraft != updated {
+                    layout.editorTitleDraft = updated
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            ContentUnavailableView(
-                "No Item Selected",
-                systemImage: "doc.text",
-                description: Text("Click this pane and select an item to view it here.")
-            )
-        }
+        )
     }
 
-    private func inactiveSplitPaneEditorContent(detail: WorkspaceItemDetail, paneIndex: Int) -> some View {
-        let isSharedWithActive = detail.item.id == layout.selectedItemId && !layout.editorDraftLocked
-        let displayTitle = isSharedWithActive ? layout.editorTitleDraft : detail.item.title
-        let displayContent = isSharedWithActive ? layout.editorContentDraft : (detail.item.contentInline ?? "")
-        return VStack(alignment: .leading, spacing: 12) {
-            Text(displayTitle.isEmpty ? "Untitled" : displayTitle)
-                .font(.title2.weight(.semibold))
-                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgPrimary))
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            Divider()
-
-            if detail.item.kind == .markdown {
-                TypicaTextKit2View(
-                    itemId: "\(detail.item.id)-split-\(paneIndex)",
-                    text: .constant(displayContent),
-                    theme: store.activeTheme,
-                    keymapMode: .default,
-                    isLivePreviewEnabled: layout.editorPresentationMode != .source,
-                    isEditable: false,
-                    revealActiveLineSyntax: false
-                )
-                .background(Color(typicaHex: store.activeTheme.tokens.bgPrimary))
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if detail.item.kind == .plaintext {
-                TypicaTextKit2View(
-                    itemId: "\(detail.item.id)-split-\(paneIndex)",
-                    text: .constant(displayContent),
-                    theme: store.activeTheme,
-                    keymapMode: .default,
-                    isLivePreviewEnabled: false,
-                    isEditable: false,
-                    revealActiveLineSyntax: false,
-                    isMarkdown: false,
-                    useReadableMeasure: true
-                )
-                .background(Color(typicaHex: store.activeTheme.tokens.bgPrimary))
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                TypicaViewerRouterView(
-                    detail: detail,
-                    contentDraft: .constant(displayContent),
-                    bridge: store.bridge,
-                    theme: store.activeTheme,
-                    keymapMode: .default,
-                    onCommand: { commandId in
-                        dispatcher.execute(commandId: commandId)
-                    }
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
+    private func paneDisplayContent(paneIndex: Int?, detail: WorkspaceItemDetail) -> String {
+        guard let paneIndex else {
+            return layout.editorContentDraft
         }
-        .padding(16)
+        if layout.activeSplitPaneIndex == paneIndex {
+            return layout.editorContentDraft
+        }
+        if detail.item.id == layout.selectedItemId && !layout.editorDraftLocked {
+            return layout.editorContentDraft
+        }
+        return detail.item.contentInline ?? ""
+    }
+
+    private func paneContentBinding(paneIndex: Int?, detail: WorkspaceItemDetail) -> Binding<String> {
+        guard let paneIndex else {
+            return $layout.editorContentDraft
+        }
+        let fallback = detail.item.contentInline ?? ""
+        return Binding(
+            get: {
+                if layout.activeSplitPaneIndex == paneIndex {
+                    return layout.editorContentDraft
+                }
+                let targetId = paneIndex == 0 ? layout.primaryPaneItemId : layout.secondaryPaneItemId
+                if let targetId {
+                    if targetId == layout.selectedItemId && !layout.editorDraftLocked {
+                        return layout.editorContentDraft
+                    }
+                    if let resolved = resolveSecondaryPaneDetail(itemId: targetId) {
+                        return resolved.item.contentInline ?? ""
+                    }
+                }
+                return fallback
+            },
+            set: { updated in
+                guard layout.activeSplitPaneIndex == paneIndex else {
+                    return
+                }
+                if layout.editorContentDraft != updated {
+                    layout.editorContentDraft = updated
+                }
+            }
+        )
+    }
+
+    private func paneSelectionStartBinding(paneIndex: Int?) -> Binding<Int> {
+        guard let paneIndex else {
+            return $layout.editorSelectionStart
+        }
+        return Binding(
+            get: { layout.splitPaneEditorState(for: paneIndex).selectionStart },
+            set: { layout.updateSplitPaneEditorState(paneIndex: paneIndex, selectionStart: $0) }
+        )
+    }
+
+    private func paneSelectionLengthBinding(paneIndex: Int?) -> Binding<Int> {
+        guard let paneIndex else {
+            return $layout.editorSelectionLength
+        }
+        return Binding(
+            get: { layout.splitPaneEditorState(for: paneIndex).selectionLength },
+            set: { layout.updateSplitPaneEditorState(paneIndex: paneIndex, selectionLength: $0) }
+        )
+    }
+
+    private func paneScrollOffsetBinding(paneIndex: Int?) -> Binding<Double> {
+        guard let paneIndex else {
+            return $layout.editorScrollOffset
+        }
+        return Binding(
+            get: { layout.splitPaneEditorState(for: paneIndex).scrollOffset },
+            set: { layout.updateSplitPaneEditorState(paneIndex: paneIndex, scrollOffset: $0) }
+        )
+    }
+
+    private func paneSplitPreviewScrollOffsetBinding(paneIndex: Int?) -> Binding<Double> {
+        guard let paneIndex else {
+            return $layout.editorSplitPreviewScrollOffset
+        }
+        return Binding(
+            get: { layout.splitPaneEditorState(for: paneIndex).splitPreviewScrollOffset },
+            set: { layout.updateSplitPaneEditorState(paneIndex: paneIndex, splitPreviewScrollOffset: $0) }
+        )
+    }
+
+    private func paneFocusBinding(paneIndex: Int?) -> Binding<Bool> {
+        guard let paneIndex else {
+            return $layout.isEditorFocused
+        }
+        return Binding(
+            get: { layout.activeSplitPaneIndex == paneIndex && layout.isEditorFocused },
+            set: { focused in
+                if layout.activeSplitPaneIndex == paneIndex {
+                    layout.isEditorFocused = focused
+                }
+            }
+        )
     }
 
     private func trashedItemBanner(detail: WorkspaceItemDetail) -> some View {
@@ -1424,14 +1501,23 @@ public struct TypicaWorkspaceView: View {
         .background(Color(typicaHex: store.activeTheme.tokens.warning).opacity(0.14))
     }
 
-    private func selectedItemEditorContent(detail: WorkspaceItemDetail) -> some View {
+    private func itemEditorContent(
+        detail: WorkspaceItemDetail,
+        paneIndex: Int?,
+        isActive: Bool
+    ) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
-                TextField("Title", text: $layout.editorTitleDraft)
-                    .font(.title2.weight(.semibold))
-                    .textFieldStyle(.plain)
+                TextField(
+                    isActive ? "Title" : "Untitled",
+                    text: paneTitleBinding(paneIndex: paneIndex, detail: detail)
+                )
+                .font(.title2.weight(.semibold))
+                .textFieldStyle(.plain)
+                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgPrimary))
+                .disabled(!isActive)
 
-                if detail.item.kind == .markdown {
+                if isActive && detail.item.kind == .markdown {
                     Picker("Editor Mode", selection: $layout.editorPresentationMode) {
                         ForEach(EditorPresentationMode.allCases, id: \.self) { mode in
                             Text(mode.displayTitle).tag(mode)
@@ -1445,43 +1531,50 @@ public struct TypicaWorkspaceView: View {
 
             Divider()
 
-            if layout.isEditorFindPresented && WorkspaceCommandDispatcher.supportsInEditorFind(detail.item) {
+            if isActive && layout.isEditorFindPresented && WorkspaceCommandDispatcher.supportsInEditorFind(detail.item) {
                 editorFindAndReplaceBar
             }
 
-            selectedItemBodyPane(detail: detail)
+            selectedItemBodyPane(detail: detail, paneIndex: paneIndex, isActive: isActive)
         }
         .padding(16)
-        .navigationTitle(detail.item.title.isEmpty ? "Untitled" : detail.item.title)
     }
 
     @ViewBuilder
-    private func selectedItemBodyPane(detail: WorkspaceItemDetail) -> some View {
+    private func selectedItemBodyPane(
+        detail: WorkspaceItemDetail,
+        paneIndex: Int?,
+        isActive: Bool
+    ) -> some View {
         Group {
             if detail.item.kind == .markdown {
-                markdownDetailEditorView(detail: detail)
+                markdownDetailEditorView(detail: detail, paneIndex: paneIndex, isActive: isActive)
             } else if detail.item.kind == .plaintext {
-                plaintextEditorView(detail: detail)
+                plaintextEditorView(detail: detail, paneIndex: paneIndex, isActive: isActive)
             } else {
-                viewerRouterView(detail: detail)
+                viewerRouterView(detail: detail, paneIndex: paneIndex, isActive: isActive)
             }
         }
-        .environment(\.typicaEditorReplaceBridge, layout.editorReplaceBridge)
+        .environment(\.typicaEditorReplaceBridge, isActive ? layout.editorReplaceBridge : nil)
     }
 
-    private func plaintextEditorView(detail: WorkspaceItemDetail) -> some View {
+    private func plaintextEditorView(
+        detail: WorkspaceItemDetail,
+        paneIndex: Int?,
+        isActive: Bool
+    ) -> some View {
         TypicaTextKit2View(
             itemId: detail.item.id,
-            text: $layout.editorContentDraft,
-            selectionStart: $layout.editorSelectionStart,
-            selectionLength: $layout.editorSelectionLength,
-            scrollOffset: $layout.editorScrollOffset,
-            isFocused: $layout.isEditorFocused,
+            text: paneContentBinding(paneIndex: paneIndex, detail: detail),
+            selectionStart: paneSelectionStartBinding(paneIndex: paneIndex),
+            selectionLength: paneSelectionLengthBinding(paneIndex: paneIndex),
+            scrollOffset: paneScrollOffsetBinding(paneIndex: paneIndex),
+            isFocused: paneFocusBinding(paneIndex: paneIndex),
             theme: store.activeTheme,
-            keymapMode: store.keymapMode,
-            keymapOverridesJson: store.keymapOverridesJson,
+            keymapMode: isActive ? store.keymapMode : .default,
+            keymapOverridesJson: isActive ? store.keymapOverridesJson : nil,
             isLivePreviewEnabled: false,
-            isEditable: true,
+            isEditable: isActive,
             revealActiveLineSyntax: false,
             isMarkdown: false,
             useReadableMeasure: true,
@@ -1494,21 +1587,25 @@ public struct TypicaWorkspaceView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func viewerRouterView(detail: WorkspaceItemDetail) -> some View {
+    private func viewerRouterView(
+        detail: WorkspaceItemDetail,
+        paneIndex: Int?,
+        isActive: Bool
+    ) -> some View {
         TypicaViewerRouterView(
             detail: detail,
-            contentDraft: $layout.editorContentDraft,
-            selectionStart: $layout.editorSelectionStart,
-            selectionLength: $layout.editorSelectionLength,
-            scrollOffset: $layout.editorScrollOffset,
-            isFocused: $layout.isEditorFocused,
-            isFindPresented: layout.isEditorFindPresented,
-            findRevealToken: layout.editorFindRevealToken,
+            contentDraft: paneContentBinding(paneIndex: paneIndex, detail: detail),
+            selectionStart: paneSelectionStartBinding(paneIndex: paneIndex),
+            selectionLength: paneSelectionLengthBinding(paneIndex: paneIndex),
+            scrollOffset: paneScrollOffsetBinding(paneIndex: paneIndex),
+            isFocused: paneFocusBinding(paneIndex: paneIndex),
+            isFindPresented: isActive ? layout.isEditorFindPresented : false,
+            findRevealToken: isActive ? layout.editorFindRevealToken : 0,
             bridge: store.bridge,
             theme: store.activeTheme,
-            keymapMode: store.keymapMode,
-            keymapOverridesJson: store.keymapOverridesJson,
-            onUpdateTags: { updatedTags in
+            keymapMode: isActive ? store.keymapMode : .default,
+            keymapOverridesJson: isActive ? store.keymapOverridesJson : nil,
+            onUpdateTags: isActive ? { updatedTags in
                 let isDirty = layout.isEditorDraftDirty
                 if let updated = try? store.updateSelectedItem(
                     title: isDirty ? layout.editorTitleDraft : nil,
@@ -1518,10 +1615,10 @@ public struct TypicaWorkspaceView: View {
                 ) {
                     layout.applyItemDetail(updated)
                 }
-            },
-            onOpenLinkedItem: { targetItemId in
+            } : nil,
+            onOpenLinkedItem: isActive ? { targetItemId in
                 selectItem(targetItemId)
-            },
+            } : nil,
             onCommand: { commandId in
                 dispatcher.execute(commandId: commandId)
             }
@@ -1588,43 +1685,72 @@ public struct TypicaWorkspaceView: View {
     }
 
     @ViewBuilder
-    private func markdownDetailEditorView(detail: WorkspaceItemDetail) -> some View {
+    private func markdownDetailEditorView(
+        detail: WorkspaceItemDetail,
+        paneIndex: Int?,
+        isActive: Bool
+    ) -> some View {
         switch layout.editorPresentationMode {
         case .livePreview:
-            markdownEditorPane(detail: detail, isLivePreviewEnabled: true)
+            markdownEditorPane(
+                detail: detail,
+                paneIndex: paneIndex,
+                isActive: isActive,
+                isLivePreviewEnabled: true
+            )
         case .source:
-            markdownEditorPane(detail: detail, isLivePreviewEnabled: false)
+            markdownEditorPane(
+                detail: detail,
+                paneIndex: paneIndex,
+                isActive: isActive,
+                isLivePreviewEnabled: false
+            )
         case .split:
             if layout.mode == .compact {
                 VStack(spacing: 0) {
-                    markdownEditorPane(detail: detail, isLivePreviewEnabled: false)
+                    markdownEditorPane(
+                        detail: detail,
+                        paneIndex: paneIndex,
+                        isActive: isActive,
+                        isLivePreviewEnabled: false
+                    )
                     Divider()
-                    markdownPreviewPane(detail: detail)
+                    markdownPreviewPane(detail: detail, paneIndex: paneIndex, isActive: isActive)
                 }
             } else {
                 HStack(spacing: 0) {
-                    markdownEditorPane(detail: detail, isLivePreviewEnabled: false)
+                    markdownEditorPane(
+                        detail: detail,
+                        paneIndex: paneIndex,
+                        isActive: isActive,
+                        isLivePreviewEnabled: false
+                    )
                     Divider()
-                    markdownPreviewPane(detail: detail)
+                    markdownPreviewPane(detail: detail, paneIndex: paneIndex, isActive: isActive)
                 }
             }
         }
     }
 
-    private func markdownEditorPane(detail: WorkspaceItemDetail, isLivePreviewEnabled: Bool) -> some View {
+    private func markdownEditorPane(
+        detail: WorkspaceItemDetail,
+        paneIndex: Int?,
+        isActive: Bool,
+        isLivePreviewEnabled: Bool
+    ) -> some View {
         TypicaTextKit2View(
             itemId: detail.item.id,
-            text: $layout.editorContentDraft,
-            selectionStart: $layout.editorSelectionStart,
-            selectionLength: $layout.editorSelectionLength,
-            scrollOffset: $layout.editorScrollOffset,
-            isFocused: $layout.isEditorFocused,
+            text: paneContentBinding(paneIndex: paneIndex, detail: detail),
+            selectionStart: paneSelectionStartBinding(paneIndex: paneIndex),
+            selectionLength: paneSelectionLengthBinding(paneIndex: paneIndex),
+            scrollOffset: paneScrollOffsetBinding(paneIndex: paneIndex),
+            isFocused: paneFocusBinding(paneIndex: paneIndex),
             theme: store.activeTheme,
-            keymapMode: store.keymapMode,
-            keymapOverridesJson: store.keymapOverridesJson,
+            keymapMode: isActive ? store.keymapMode : .default,
+            keymapOverridesJson: isActive ? store.keymapOverridesJson : nil,
             isLivePreviewEnabled: isLivePreviewEnabled,
-            isEditable: true,
-            revealActiveLineSyntax: true,
+            isEditable: isActive,
+            revealActiveLineSyntax: isActive,
             onCommand: { commandId in
                 dispatcher.execute(commandId: commandId)
             }
@@ -1633,11 +1759,18 @@ public struct TypicaWorkspaceView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func markdownPreviewPane(detail: WorkspaceItemDetail) -> some View {
-        TypicaTextKit2View(
+    private func markdownPreviewPane(
+        detail: WorkspaceItemDetail,
+        paneIndex: Int?,
+        isActive: Bool
+    ) -> some View {
+        let previewText = isActive
+            ? layout.editorContentDraft
+            : paneDisplayContent(paneIndex: paneIndex, detail: detail)
+        return TypicaTextKit2View(
             itemId: "\(detail.item.id)-preview",
-            text: .constant(layout.editorContentDraft),
-            scrollOffset: $layout.editorSplitPreviewScrollOffset,
+            text: .constant(previewText),
+            scrollOffset: paneSplitPreviewScrollOffsetBinding(paneIndex: paneIndex),
             theme: store.activeTheme,
             keymapMode: .default,
             isLivePreviewEnabled: true,

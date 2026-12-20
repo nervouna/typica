@@ -404,4 +404,147 @@ final class WorkspaceSplitPaneTests: XCTestCase {
             XCTAssertNil(ctx.layout.secondaryPaneItemId)
         }
     }
+
+    func testSplitPanePreservesSelectionAndScrollAcrossFocusSwitchesAndCollapse() throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        let itemA = try ctx.store.createItem(
+            title: "Alpha",
+            content: String(repeating: "Alpha line\n", count: 80)
+        )
+        let itemB = try ctx.store.createItem(
+            title: "Beta",
+            content: String(repeating: "Beta line\n", count: 80)
+        )
+        XCTAssertTrue(ctx.dispatcher.selectItem(itemA.item.id))
+
+        ctx.layout.editorSelectionStart = 42
+        ctx.layout.editorSelectionLength = 5
+        ctx.layout.editorScrollOffset = 310.5
+        ctx.layout.editorSplitPreviewScrollOffset = 72.25
+
+        ctx.dispatcher.execute(commandId: "emacs.split_window_right")
+        XCTAssertEqual(ctx.layout.splitOrientation, .horizontal)
+        XCTAssertEqual(ctx.layout.activeSplitPaneIndex, 0)
+        XCTAssertEqual(
+            ctx.layout.splitPaneEditorState(for: 0),
+            SplitPaneEditorState(
+                itemId: itemA.item.id,
+                selectionStart: 42,
+                selectionLength: 5,
+                scrollOffset: 310.5,
+                splitPreviewScrollOffset: 72.25
+            )
+        )
+        XCTAssertEqual(
+            ctx.layout.splitPaneEditorState(for: 1),
+            SplitPaneEditorState(
+                itemId: itemA.item.id,
+                selectionStart: 42,
+                selectionLength: 5,
+                scrollOffset: 310.5,
+                splitPreviewScrollOffset: 72.25
+            )
+        )
+
+        ctx.layout.editorSelectionStart = 120
+        ctx.layout.editorSelectionLength = 8
+        ctx.layout.editorScrollOffset = 540.0
+        ctx.layout.editorSplitPreviewScrollOffset = 140.0
+
+        ctx.dispatcher.execute(commandId: "emacs.other_window")
+        XCTAssertEqual(ctx.layout.activeSplitPaneIndex, 1)
+        XCTAssertEqual(ctx.layout.selectedItemId, itemA.item.id)
+        XCTAssertEqual(ctx.layout.editorSelectionStart, 42)
+        XCTAssertEqual(ctx.layout.editorSelectionLength, 5)
+        XCTAssertEqual(ctx.layout.editorScrollOffset, 310.5)
+        XCTAssertEqual(ctx.layout.editorSplitPreviewScrollOffset, 72.25)
+
+        ctx.layout.editorSelectionStart = 18
+        ctx.layout.editorSelectionLength = 3
+        ctx.layout.editorScrollOffset = 95.0
+        ctx.layout.editorSplitPreviewScrollOffset = 24.5
+
+        ctx.dispatcher.execute(commandId: "emacs.other_window")
+        XCTAssertEqual(ctx.layout.activeSplitPaneIndex, 0)
+        XCTAssertEqual(ctx.layout.editorSelectionStart, 120)
+        XCTAssertEqual(ctx.layout.editorSelectionLength, 8)
+        XCTAssertEqual(ctx.layout.editorScrollOffset, 540.0)
+        XCTAssertEqual(ctx.layout.editorSplitPreviewScrollOffset, 140.0)
+        XCTAssertEqual(ctx.layout.splitPaneEditorState(for: 1).selectionStart, 18)
+        XCTAssertEqual(ctx.layout.splitPaneEditorState(for: 1).selectionLength, 3)
+        XCTAssertEqual(ctx.layout.splitPaneEditorState(for: 1).scrollOffset, 95.0)
+        XCTAssertEqual(ctx.layout.splitPaneEditorState(for: 1).splitPreviewScrollOffset, 24.5)
+
+        XCTAssertTrue(ctx.dispatcher.focusSplitPane(index: 1))
+        XCTAssertTrue(ctx.dispatcher.selectItem(itemB.item.id))
+        XCTAssertEqual(ctx.layout.editorSelectionStart, 0)
+        XCTAssertEqual(ctx.layout.editorSelectionLength, 0)
+        XCTAssertEqual(ctx.layout.editorScrollOffset, 0)
+        XCTAssertEqual(ctx.layout.editorSplitPreviewScrollOffset, 0)
+        XCTAssertEqual(ctx.layout.splitPaneEditorState(for: 0).selectionStart, 120)
+        XCTAssertEqual(ctx.layout.splitPaneEditorState(for: 0).scrollOffset, 540.0)
+
+        ctx.layout.editorSelectionStart = 250
+        ctx.layout.editorSelectionLength = 11
+        ctx.layout.editorScrollOffset = 780.25
+        ctx.layout.editorSplitPreviewScrollOffset = 215.75
+
+        XCTAssertTrue(ctx.dispatcher.focusSplitPane(index: 0))
+        XCTAssertEqual(ctx.layout.selectedItemId, itemA.item.id)
+        XCTAssertEqual(ctx.layout.editorSelectionStart, 120)
+        XCTAssertEqual(ctx.layout.editorSelectionLength, 8)
+        XCTAssertEqual(ctx.layout.editorScrollOffset, 540.0)
+        XCTAssertEqual(ctx.layout.editorSplitPreviewScrollOffset, 140.0)
+
+        ctx.layout.updateSplitPaneEditorState(
+            paneIndex: 1,
+            selectionStart: 260,
+            selectionLength: 4,
+            scrollOffset: 805.5,
+            splitPreviewScrollOffset: 225.0
+        )
+        XCTAssertEqual(ctx.layout.editorSelectionStart, 120)
+        XCTAssertEqual(ctx.layout.editorScrollOffset, 540.0)
+
+        ctx.dispatcher.execute(commandId: "emacs.other_window")
+        XCTAssertEqual(ctx.layout.activeSplitPaneIndex, 1)
+        XCTAssertEqual(ctx.layout.selectedItemId, itemB.item.id)
+        XCTAssertEqual(ctx.layout.editorSelectionStart, 260)
+        XCTAssertEqual(ctx.layout.editorSelectionLength, 4)
+        XCTAssertEqual(ctx.layout.editorScrollOffset, 805.5)
+        XCTAssertEqual(ctx.layout.editorSplitPreviewScrollOffset, 225.0)
+
+        XCTAssertTrue(ctx.dispatcher.focusSplitPane(index: 0))
+        XCTAssertTrue(ctx.dispatcher.closeSplitPane(index: 0))
+        XCTAssertEqual(ctx.layout.splitOrientation, .none)
+        XCTAssertEqual(ctx.layout.selectedItemId, itemB.item.id)
+        XCTAssertEqual(ctx.layout.editorSelectionStart, 260)
+        XCTAssertEqual(ctx.layout.editorSelectionLength, 4)
+        XCTAssertEqual(ctx.layout.editorScrollOffset, 805.5)
+        XCTAssertEqual(ctx.layout.editorSplitPreviewScrollOffset, 225.0)
+        XCTAssertEqual(ctx.layout.secondaryPaneEditorState, SplitPaneEditorState())
+
+        XCTAssertTrue(ctx.dispatcher.splitWindowBelow())
+        ctx.layout.editorSelectionStart = 310
+        ctx.layout.editorSelectionLength = 6
+        ctx.layout.editorScrollOffset = 920.0
+        ctx.layout.editorSplitPreviewScrollOffset = 300.0
+        ctx.dispatcher.execute(commandId: "emacs.other_window")
+        XCTAssertTrue(ctx.dispatcher.selectItem(itemA.item.id))
+        ctx.layout.editorSelectionStart = 64
+        ctx.layout.editorSelectionLength = 2
+        ctx.layout.editorScrollOffset = 188.0
+        ctx.layout.editorSplitPreviewScrollOffset = 44.0
+
+        ctx.dispatcher.execute(commandId: "emacs.delete_other_windows")
+        XCTAssertEqual(ctx.layout.splitOrientation, .none)
+        XCTAssertEqual(ctx.layout.selectedItemId, itemA.item.id)
+        XCTAssertEqual(ctx.layout.editorSelectionStart, 64)
+        XCTAssertEqual(ctx.layout.editorSelectionLength, 2)
+        XCTAssertEqual(ctx.layout.editorScrollOffset, 188.0)
+        XCTAssertEqual(ctx.layout.editorSplitPreviewScrollOffset, 44.0)
+        XCTAssertEqual(ctx.layout.secondaryPaneEditorState, SplitPaneEditorState())
+    }
 }
