@@ -604,9 +604,16 @@ fn find_entry_activate_command(initial_direction: VimSearchDirection) -> Command
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowEmacsPrefix {
+    None,
+    CtrlX,
+    CtrlC,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WindowEmacsResolution {
     None,
-    PrefixPending,
+    PrefixPending(WindowEmacsPrefix),
     Dispatch(CommandId),
 }
 
@@ -617,7 +624,7 @@ struct WindowEmacsContext {
     mode: KeymapMode,
     editor_focused: bool,
     entry_focused: bool,
-    ctrl_x_pending: bool,
+    pending_prefix: WindowEmacsPrefix,
 }
 
 fn resolve_window_emacs_command(
@@ -632,19 +639,33 @@ fn resolve_window_emacs_command(
     {
         return WindowEmacsResolution::None;
     }
-    if ctx.ctrl_x_pending {
-        if mods.ctrl && !mods.alt && !mods.meta && !mods.shift {
-            return match code {
-                typica_keymap::KeyCode::Char('f') | typica_keymap::KeyCode::Char('F') => {
-                    WindowEmacsResolution::Dispatch(CommandId::EmacsFindFile)
-                }
-                typica_keymap::KeyCode::Char('s') | typica_keymap::KeyCode::Char('S') => {
-                    WindowEmacsResolution::Dispatch(CommandId::EmacsSaveBuffer)
-                }
-                _ => WindowEmacsResolution::None,
-            };
+    match ctx.pending_prefix {
+        WindowEmacsPrefix::CtrlX => {
+            if mods.ctrl && !mods.alt && !mods.meta && !mods.shift {
+                return match code {
+                    typica_keymap::KeyCode::Char('f') | typica_keymap::KeyCode::Char('F') => {
+                        WindowEmacsResolution::Dispatch(CommandId::EmacsFindFile)
+                    }
+                    typica_keymap::KeyCode::Char('s') | typica_keymap::KeyCode::Char('S') => {
+                        WindowEmacsResolution::Dispatch(CommandId::EmacsSaveBuffer)
+                    }
+                    _ => WindowEmacsResolution::None,
+                };
+            }
+            return WindowEmacsResolution::None;
         }
-        return WindowEmacsResolution::None;
+        WindowEmacsPrefix::CtrlC => {
+            if !mods.alt && !mods.meta && !mods.shift {
+                return match code {
+                    typica_keymap::KeyCode::Char('s') | typica_keymap::KeyCode::Char('S') => {
+                        WindowEmacsResolution::Dispatch(CommandId::NavSearch)
+                    }
+                    _ => WindowEmacsResolution::None,
+                };
+            }
+            return WindowEmacsResolution::None;
+        }
+        WindowEmacsPrefix::None => {}
     }
     if mods.alt && !mods.ctrl && !mods.meta && !mods.shift {
         return match code {
@@ -654,19 +675,43 @@ fn resolve_window_emacs_command(
             _ => WindowEmacsResolution::None,
         };
     }
-    if mods.ctrl
-        && !mods.alt
-        && !mods.meta
-        && !mods.shift
-        && !ctx.entry_focused
-        && matches!(
-            code,
-            typica_keymap::KeyCode::Char('x') | typica_keymap::KeyCode::Char('X')
-        )
-    {
-        return WindowEmacsResolution::PrefixPending;
+    if mods.ctrl && !mods.alt && !mods.meta && !mods.shift && !ctx.entry_focused {
+        return match code {
+            typica_keymap::KeyCode::Char('x') | typica_keymap::KeyCode::Char('X') => {
+                WindowEmacsResolution::PrefixPending(WindowEmacsPrefix::CtrlX)
+            }
+            typica_keymap::KeyCode::Char('c') | typica_keymap::KeyCode::Char('C') => {
+                WindowEmacsResolution::PrefixPending(WindowEmacsPrefix::CtrlC)
+            }
+            _ => WindowEmacsResolution::None,
+        };
     }
     WindowEmacsResolution::None
+}
+
+fn resolve_window_nav_search_command(
+    app_locked: bool,
+    has_visible_dialog: bool,
+    mode: KeymapMode,
+    code: typica_keymap::KeyCode,
+    mods: KeyModifiers,
+) -> Option<CommandId> {
+    if app_locked || has_visible_dialog {
+        return None;
+    }
+    if !matches!(
+        code,
+        typica_keymap::KeyCode::Char('f') | typica_keymap::KeyCode::Char('F')
+    ) || !mods.shift
+        || mods.alt
+    {
+        return None;
+    }
+    if (mods.ctrl && !mods.meta) || (mode == KeymapMode::Default && mods.meta && !mods.ctrl) {
+        Some(CommandId::NavSearch)
+    } else {
+        None
+    }
 }
 
 fn resolve_window_emacs_isearch_command(
@@ -2357,6 +2402,24 @@ impl AppContext {
         if should_refresh_ai {
             Self::trigger_ai_status_refresh(ctx);
         }
+    }
+
+    fn focus_workspace_search(ctx: &Rc<RefCell<Self>>) {
+        let (outer_show, inner_show) = pane_focus_split_visibility(FocusPane::List);
+        let search_entry = {
+            let mut guard = ctx.borrow_mut();
+            let width = if guard.window.width() > 0 {
+                guard.window.width()
+            } else {
+                guard.window.default_width()
+            };
+            guard.apply_adaptive_layout(width);
+            guard.outer_split.set_show_content(outer_show);
+            guard.inner_split.set_show_content(inner_show);
+            guard.workspace.layout_mut().is_search_focused = false;
+            guard.search_entry.clone()
+        };
+        search_entry.grab_focus();
     }
 
     fn sync_cursor_selection_from_active_buffer(&mut self) {
@@ -4327,6 +4390,26 @@ impl AppContext {
                 }
                 true
             }
+            CommandId::NavSearch => {
+                let (res, focus_search) = {
+                    let mut guard = ctx.borrow_mut();
+                    let res = guard.workspace.dispatch_command_invocation(inv);
+                    let focus_search = guard.workspace.layout().is_search_focused;
+                    (res, focus_search)
+                };
+                match res {
+                    Ok(handled) => {
+                        if handled && focus_search {
+                            Self::focus_workspace_search(ctx);
+                        }
+                        handled
+                    }
+                    Err(err) => {
+                        ctx.borrow().set_error_status(&err.to_string());
+                        true
+                    }
+                }
+            }
             CommandId::NavFocusSidebar
             | CommandId::NavFocusList
             | CommandId::NavFocusEditor
@@ -4479,9 +4562,7 @@ impl AppContext {
                         );
                         Self::sync_find_replace_ui(ctx, true, focus_find_entry);
                         if focus_search {
-                            let search_entry = ctx.borrow().search_entry.clone();
-                            search_entry.grab_focus();
-                            ctx.borrow_mut().workspace.layout_mut().is_search_focused = false;
+                            Self::focus_workspace_search(ctx);
                         }
                     }
                     Err(err) => ctx.borrow().set_error_status(&err.to_string()),
@@ -6583,10 +6664,10 @@ pub fn build_application() -> adw::Application {
         let window_key_ctrl = gtk4::EventControllerKey::new();
         {
             let ctx_ref = ctx.clone();
-            let emacs_ctrl_x_pending = Rc::new(Cell::new(false));
+            let emacs_pending_prefix = Rc::new(Cell::new(WindowEmacsPrefix::None));
             window_key_ctrl.connect_key_pressed(move |_ctrl, key, _keycode, state| {
                 if ctx_ref.borrow().workspace.is_app_locked() {
-                    emacs_ctrl_x_pending.set(false);
+                    emacs_pending_prefix.set(WindowEmacsPrefix::None);
                     return glib::Propagation::Proceed;
                 }
                 let mods = modifiers_from_gdk(state);
@@ -6594,8 +6675,9 @@ pub fn build_application() -> adw::Application {
                 let Some(ev) = typica_linux_core::translate_gdk_keyval(keyval, mods) else {
                     return glib::Propagation::Proceed;
                 };
-                let was_ctrl_x_pending = emacs_ctrl_x_pending.replace(false);
-                if !mods.ctrl && !mods.alt && !mods.meta {
+                let pending_prefix = emacs_pending_prefix.replace(WindowEmacsPrefix::None);
+                if pending_prefix == WindowEmacsPrefix::None && !mods.ctrl && !mods.alt && !mods.meta
+                {
                     return glib::Propagation::Proceed;
                 }
                 let (mode, editor_has_focus, entry_has_focus, has_visible_dialog) = {
@@ -6617,13 +6699,13 @@ pub fn build_application() -> adw::Application {
                         mode,
                         editor_focused: editor_has_focus,
                         entry_focused: entry_has_focus,
-                        ctrl_x_pending: was_ctrl_x_pending,
+                        pending_prefix,
                     },
                     ev.code,
                     mods,
                 ) {
-                    WindowEmacsResolution::PrefixPending => {
-                        emacs_ctrl_x_pending.set(true);
+                    WindowEmacsResolution::PrefixPending(next_prefix) => {
+                        emacs_pending_prefix.set(next_prefix);
                         return glib::Propagation::Stop;
                     }
                     WindowEmacsResolution::Dispatch(command) => {
@@ -6632,12 +6714,24 @@ pub fn build_application() -> adw::Application {
                     }
                     WindowEmacsResolution::None => {}
                 }
-                if !was_ctrl_x_pending
+                if pending_prefix == WindowEmacsPrefix::None
                     && let Some(command) = resolve_window_emacs_isearch_command(
                         false,
                         has_visible_dialog,
                         mode,
                         editor_has_focus,
+                        ev.code,
+                        mods,
+                    )
+                {
+                    AppContext::dispatch_command(&ctx_ref, command);
+                    return glib::Propagation::Stop;
+                }
+                if pending_prefix == WindowEmacsPrefix::None
+                    && let Some(command) = resolve_window_nav_search_command(
+                        false,
+                        has_visible_dialog,
+                        mode,
                         ev.code,
                         mods,
                     )
@@ -7808,7 +7902,7 @@ mod tests {
             mode: KeymapMode::Emacs,
             editor_focused: false,
             entry_focused: false,
-            ctrl_x_pending: false,
+            pending_prefix: WindowEmacsPrefix::None,
         };
         assert_eq!(
             resolve_window_emacs_command(
@@ -7823,7 +7917,11 @@ mod tests {
         );
         assert_eq!(
             resolve_window_emacs_command(base_emacs, typica_keymap::KeyCode::Char('x'), ctrl),
-            WindowEmacsResolution::PrefixPending
+            WindowEmacsResolution::PrefixPending(WindowEmacsPrefix::CtrlX)
+        );
+        assert_eq!(
+            resolve_window_emacs_command(base_emacs, typica_keymap::KeyCode::Char('c'), ctrl),
+            WindowEmacsResolution::PrefixPending(WindowEmacsPrefix::CtrlC)
         );
         assert_eq!(
             resolve_window_emacs_command(
@@ -7839,7 +7937,18 @@ mod tests {
         assert_eq!(
             resolve_window_emacs_command(
                 WindowEmacsContext {
-                    ctrl_x_pending: true,
+                    entry_focused: true,
+                    ..base_emacs
+                },
+                typica_keymap::KeyCode::Char('c'),
+                ctrl,
+            ),
+            WindowEmacsResolution::None
+        );
+        assert_eq!(
+            resolve_window_emacs_command(
+                WindowEmacsContext {
+                    pending_prefix: WindowEmacsPrefix::CtrlX,
                     ..base_emacs
                 },
                 typica_keymap::KeyCode::Char('f'),
@@ -7850,13 +7959,35 @@ mod tests {
         assert_eq!(
             resolve_window_emacs_command(
                 WindowEmacsContext {
-                    ctrl_x_pending: true,
+                    pending_prefix: WindowEmacsPrefix::CtrlX,
                     ..base_emacs
                 },
                 typica_keymap::KeyCode::Char('s'),
                 ctrl,
             ),
             WindowEmacsResolution::Dispatch(CommandId::EmacsSaveBuffer)
+        );
+        assert_eq!(
+            resolve_window_emacs_command(
+                WindowEmacsContext {
+                    pending_prefix: WindowEmacsPrefix::CtrlC,
+                    ..base_emacs
+                },
+                typica_keymap::KeyCode::Char('s'),
+                KeyModifiers::default(),
+            ),
+            WindowEmacsResolution::Dispatch(CommandId::NavSearch)
+        );
+        assert_eq!(
+            resolve_window_emacs_command(
+                WindowEmacsContext {
+                    pending_prefix: WindowEmacsPrefix::CtrlC,
+                    ..base_emacs
+                },
+                typica_keymap::KeyCode::Char('s'),
+                ctrl,
+            ),
+            WindowEmacsResolution::Dispatch(CommandId::NavSearch)
         );
         assert_eq!(
             resolve_window_emacs_command(
@@ -7873,7 +8004,7 @@ mod tests {
             resolve_window_emacs_command(
                 WindowEmacsContext {
                     has_visible_dialog: true,
-                    ctrl_x_pending: true,
+                    pending_prefix: WindowEmacsPrefix::CtrlX,
                     ..base_emacs
                 },
                 typica_keymap::KeyCode::Char('f'),
@@ -7891,6 +8022,82 @@ mod tests {
                 alt,
             ),
             WindowEmacsResolution::None
+        );
+
+        let meta_shift = KeyModifiers {
+            meta: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_window_nav_search_command(
+                false,
+                false,
+                KeymapMode::Default,
+                typica_keymap::KeyCode::Char('F'),
+                ctrl_shift,
+            ),
+            Some(CommandId::NavSearch)
+        );
+        assert_eq!(
+            resolve_window_nav_search_command(
+                false,
+                false,
+                KeymapMode::Emacs,
+                typica_keymap::KeyCode::Char('f'),
+                ctrl_shift,
+            ),
+            Some(CommandId::NavSearch)
+        );
+        assert_eq!(
+            resolve_window_nav_search_command(
+                false,
+                false,
+                KeymapMode::Default,
+                typica_keymap::KeyCode::Char('F'),
+                meta_shift,
+            ),
+            Some(CommandId::NavSearch)
+        );
+        assert_eq!(
+            resolve_window_nav_search_command(
+                false,
+                false,
+                KeymapMode::Emacs,
+                typica_keymap::KeyCode::Char('F'),
+                meta_shift,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_window_nav_search_command(
+                false,
+                false,
+                KeymapMode::Default,
+                typica_keymap::KeyCode::Char('f'),
+                ctrl,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_window_nav_search_command(
+                true,
+                false,
+                KeymapMode::Default,
+                typica_keymap::KeyCode::Char('F'),
+                ctrl_shift,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_window_nav_search_command(
+                false,
+                true,
+                KeymapMode::Default,
+                typica_keymap::KeyCode::Char('F'),
+                ctrl_shift,
+            ),
+            None
         );
 
         assert_eq!(
