@@ -15,6 +15,8 @@ final class CommandPaletteTests: XCTestCase {
         XCTAssertTrue(ids.contains("editor.toggle_preview"))
         XCTAssertTrue(ids.contains("vim.enter_normal"))
         XCTAssertTrue(ids.contains("emacs.kill_line"))
+        XCTAssertTrue(ids.contains("emacs.isearch_forward"))
+        XCTAssertTrue(ids.contains("emacs.isearch_backward"))
     }
 
     func testCommandPaletteFilteringAndRanking() {
@@ -22,6 +24,10 @@ final class CommandPaletteTests: XCTestCase {
 
         let allMatches = CommandPaletteFilter.filter(commands: commands, query: "   ")
         XCTAssertEqual(allMatches.count, commands.count)
+
+        let isearchMatches = CommandPaletteFilter.filter(commands: commands, query: "isearch")
+        XCTAssertTrue(isearchMatches.contains(where: { $0.id == "emacs.isearch_forward" }))
+        XCTAssertTrue(isearchMatches.contains(where: { $0.id == "emacs.isearch_backward" }))
 
         let sidebarMatches = CommandPaletteFilter.filter(commands: commands, query: "toggle sidebar")
         XCTAssertEqual(sidebarMatches.first?.id, "nav.toggle_sidebar")

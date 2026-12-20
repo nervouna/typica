@@ -116,6 +116,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
     public private(set) var editorFindActiveMatchIndex: Int?
     public private(set) var editorFindActiveMatchRange: NSRange?
     public private(set) var editorFindRevealToken: Int = 0
+    public private(set) var editorFindFocusToken: Int = 0
     public var isInspectorPresented: Bool = false
     public var isCommandPalettePresented: Bool = false
     public var isSettingsPresented: Bool = false
@@ -182,6 +183,16 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
 
     public var editorFindMatchCount: Int {
         editorFindMatchRanges.count
+    }
+
+    public var hasPresentedModal: Bool {
+        isCommandPalettePresented
+            || isSettingsPresented
+            || isAuthPresented
+            || isShareSheetPresented
+            || isExportSheetPresented
+            || isGraphPresented
+            || isConfigPresented
     }
 
     public var isEditorDraftDirty: Bool {
@@ -1087,11 +1098,15 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
             return
         }
         isSearchFocused = false
+        if isEditorFocused {
+            isEditorFocused = false
+        }
         isEditorFindPresented = true
         if includeReplace {
             isEditorReplacePresented = true
         }
         editorFindRevealToken &+= 1
+        editorFindFocusToken &+= 1
         refreshEditorFindMatches(syncSelection: !editorFindQuery.isEmpty)
     }
 

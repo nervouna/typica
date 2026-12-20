@@ -50,6 +50,103 @@ public struct TypicaWorkspaceView: View {
         store.isAppLocked
     }
 
+    public static func resolveEditorFindEmacsIsearchCommand(
+        key: KeyEquivalent,
+        characters: String = "",
+        modifiers: EventModifiers,
+        keymapMode: KeymapMode,
+        isAppLocked: Bool,
+        hasPresentedModal: Bool,
+        isFindPresented: Bool,
+        isFindBarFocused: Bool
+    ) -> String? {
+        guard keymapMode == .emacs,
+              !isAppLocked,
+              !hasPresentedModal,
+              isFindPresented,
+              isFindBarFocused else {
+            return nil
+        }
+        let relevantModifiers = modifiers.intersection([.control, .command, .option, .shift])
+        guard relevantModifiers == .control else {
+            return nil
+        }
+        switch normalizeControlShortcutCharacter(key.character, fallbackCharacters: characters) {
+        case "s":
+            return "emacs.isearch_forward"
+        case "r":
+            return "emacs.isearch_backward"
+        default:
+            return nil
+        }
+    }
+
+    @discardableResult
+    public static func dispatchEditorFindEmacsIsearchKey(
+        key: KeyEquivalent,
+        characters: String = "",
+        modifiers: EventModifiers,
+        keymapMode: KeymapMode,
+        isAppLocked: Bool,
+        hasPresentedModal: Bool,
+        isFindPresented: Bool,
+        isFindBarFocused: Bool,
+        dispatcher: WorkspaceCommandDispatcher
+    ) -> Bool {
+        guard let commandId = resolveEditorFindEmacsIsearchCommand(
+            key: key,
+            characters: characters,
+            modifiers: modifiers,
+            keymapMode: keymapMode,
+            isAppLocked: isAppLocked,
+            hasPresentedModal: hasPresentedModal,
+            isFindPresented: isFindPresented,
+            isFindBarFocused: isFindBarFocused
+        ) else {
+            return false
+        }
+        dispatcher.execute(commandId: commandId)
+        return true
+    }
+
+    private static func normalizeControlShortcutCharacter(
+        _ character: Character,
+        fallbackCharacters: String
+    ) -> String? {
+        if let mapped = mapControlShortcutToken(String(character)) {
+            return mapped
+        }
+        if let scalar = character.unicodeScalars.first,
+           scalar.value >= 0x20,
+           scalar.value != 0x7F {
+            return nil
+        }
+        return mapControlShortcutToken(fallbackCharacters)
+    }
+
+    private static func mapControlShortcutToken(_ raw: String) -> String? {
+        if raw.unicodeScalars.count == 1, let scalar = raw.unicodeScalars.first {
+            if scalar.value == 0x13 {
+                return "s"
+            }
+            if scalar.value == 0x12 {
+                return "r"
+            }
+        }
+        let lower = raw.lowercased()
+        if lower == "s" || lower == "r" {
+            return lower
+        }
+        return nil
+    }
+
+    private var hasPresentedWorkspaceModal: Bool {
+        layout.hasPresentedModal
+            || isCreatingFolder
+            || isCreatingTag
+            || editingFolder != nil
+    }
+
     private var dispatcher: WorkspaceCommandDispatcher {
         WorkspaceCommandDispatcher(
             store: store,
@@ -1883,6 +1980,9 @@ public struct TypicaWorkspaceView: View {
         .padding(.vertical, 8)
         .background(Color(typicaHex: store.activeTheme.tokens.bgSecondary))
         .clipShape(RoundedRectangle(cornerRadius: 8))
+        .onKeyPress(phases: [.down, .repeat]) { keyPress in
+            handleEditorFindBarKeyPress(keyPress)
+        }
         .onAppear {
             isEditorFindFieldFocused = true
         }
@@ -1891,6 +1991,26 @@ public struct TypicaWorkspaceView: View {
                 isEditorFindFieldFocused = true
             }
         }
+        .onChange(of: layout.editorFindFocusToken) { _, _ in
+            if layout.isEditorFindPresented {
+                isEditorFindFieldFocused = true
+            }
+        }
+    }
+
+    private func handleEditorFindBarKeyPress(_ keyPress: KeyPress) -> KeyPress.Result {
+        let handled = Self.dispatchEditorFindEmacsIsearchKey(
+            key: keyPress.key,
+            characters: keyPress.characters,
+            modifiers: keyPress.modifiers,
+            keymapMode: store.keymapMode,
+            isAppLocked: store.isAppLocked,
+            hasPresentedModal: hasPresentedWorkspaceModal,
+            isFindPresented: layout.isEditorFindPresented,
+            isFindBarFocused: true,
+            dispatcher: dispatcher
+        )
+        return handled ? .handled : .ignored
     }
 
     private var inspectorView: some View {

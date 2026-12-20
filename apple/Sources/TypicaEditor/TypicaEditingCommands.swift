@@ -654,6 +654,8 @@ public final class TypicaCommandExecutor {
              "editor.find_next",
              "editor.find_prev",
              "editor.replace",
+             "emacs.isearch_forward",
+             "emacs.isearch_backward",
              "emacs.execute_extended_command",
              "emacs.save_buffer",
              "emacs.find_file",
