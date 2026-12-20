@@ -537,9 +537,156 @@
                     </StackPanel>
                 </Border>
 
-                <viewers:ViewerHostControl
-                    x:Name="ContentViewerHost"
-                    Grid.Row="7" />
+                <Grid x:Name="EditorSplitGrid" Grid.Row="7">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition x:Name="EditorSplitCol0" Width="*" />
+                        <ColumnDefinition x:Name="EditorSplitCol1" Width="0" />
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition x:Name="EditorSplitRow0" Height="*" />
+                        <RowDefinition x:Name="EditorSplitRow1" Height="0" />
+                    </Grid.RowDefinitions>
+
+                    <Border
+                        x:Name="ActiveSplitPaneBorder"
+                        Grid.Row="0"
+                        Grid.Column="0"
+                        BorderThickness="0"
+                        Padding="0">
+                        <Grid RowSpacing="6">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+
+                            <Grid
+                                x:Name="ActiveSplitPaneHeader"
+                                Grid.Row="0"
+                                Padding="8,4"
+                                ColumnSpacing="8"
+                                Background="{ThemeResource LayerFillColorDefaultBrush}"
+                                Visibility="Collapsed">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <Button
+                                    x:Name="ActiveSplitPaneFocusButton"
+                                    Grid.Column="0"
+                                    HorizontalAlignment="Stretch"
+                                    HorizontalContentAlignment="Left"
+                                    Padding="4,2"
+                                    Click="OnActiveSplitPaneFocusClick">
+                                    <TextBlock
+                                        x:Name="ActiveSplitPaneTitleText"
+                                        FontSize="12"
+                                        FontWeight="SemiBold"
+                                        TextTrimming="CharacterEllipsis" />
+                                </Button>
+                                <Border
+                                    x:Name="ActiveSplitPaneBadge"
+                                    Grid.Column="1"
+                                    Padding="6,2"
+                                    CornerRadius="4"
+                                    BorderThickness="1"
+                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                    Background="{ThemeResource LayerFillColorDefaultBrush}"
+                                    VerticalAlignment="Center">
+                                    <TextBlock
+                                        x:Name="ActiveSplitPaneBadgeText"
+                                        Text="Active"
+                                        FontSize="11"
+                                        FontWeight="SemiBold" />
+                                </Border>
+                                <Button
+                                    x:Name="CollapseSplitButton"
+                                    Grid.Column="2"
+                                    Content="Collapse"
+                                    Padding="8,2"
+                                    FontSize="11"
+                                    Click="OnCollapseSplitClick" />
+                                <Button
+                                    x:Name="CloseActiveSplitPaneButton"
+                                    Grid.Column="3"
+                                    Content="Close"
+                                    Padding="8,2"
+                                    FontSize="11"
+                                    Click="OnCloseActiveSplitPaneClick" />
+                            </Grid>
+
+                            <viewers:ViewerHostControl
+                                x:Name="ContentViewerHost"
+                                Grid.Row="1" />
+                        </Grid>
+                    </Border>
+
+                    <Border
+                        x:Name="InactiveSplitPaneBorder"
+                        Grid.Row="0"
+                        Grid.Column="1"
+                        BorderThickness="1"
+                        CornerRadius="6"
+                        Padding="4"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                        Visibility="Collapsed">
+                        <Grid RowSpacing="6">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+
+                            <Grid
+                                x:Name="InactiveSplitPaneHeader"
+                                Grid.Row="0"
+                                Padding="8,4"
+                                ColumnSpacing="8"
+                                Background="{ThemeResource LayerFillColorDefaultBrush}">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <Button
+                                    x:Name="InactiveSplitPaneFocusButton"
+                                    Grid.Column="0"
+                                    HorizontalAlignment="Stretch"
+                                    HorizontalContentAlignment="Left"
+                                    Padding="4,2"
+                                    Click="OnInactiveSplitPaneFocusClick">
+                                    <TextBlock
+                                        x:Name="InactiveSplitPaneTitleText"
+                                        FontSize="12"
+                                        TextTrimming="CharacterEllipsis" />
+                                </Button>
+                                <Button
+                                    x:Name="CloseInactiveSplitPaneButton"
+                                    Grid.Column="1"
+                                    Content="Close"
+                                    Padding="8,2"
+                                    FontSize="11"
+                                    Click="OnCloseInactiveSplitPaneClick" />
+                            </Grid>
+
+                            <Grid Grid.Row="1">
+                                <viewers:ViewerHostControl x:Name="InactiveViewerHost" />
+                                <TextBlock
+                                    x:Name="InactivePaneEmptyText"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Center"
+                                    TextAlignment="Center"
+                                    TextWrapping="Wrap"
+                                    Margin="16"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    Visibility="Collapsed" />
+                                <Border
+                                    x:Name="InactivePaneClickOverlay"
+                                    Background="Transparent"
+                                    PointerPressed="OnInactiveSplitPanePointerPressed" />
+                            </Grid>
+                        </Grid>
+                    </Border>
+                </Grid>
             </Grid>
 
             <Grid

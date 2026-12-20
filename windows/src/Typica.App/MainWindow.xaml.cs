@@ -6,6 +6,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using Typica.App.Share;
 using Typica.App.Theme;
 using Typica.Core;
@@ -16,6 +17,7 @@ using Windows.Graphics;
 using Windows.Storage;
 using Windows.Storage.Pickers;
 using Windows.System;
+using Windows.UI;
 using Windows.UI.Core;
 using WinRT.Interop;
 
@@ -49,6 +51,8 @@ public sealed partial class MainWindow : Window
     private bool _isRevealingSelection;
     private bool _dialogOpen;
     private bool _isClosed;
+    private Brush? _splitActiveBorderBrush;
+    private Brush? _splitInactiveBorderBrush;
 
     public MainWindow(
         TypicaWorkspaceBridge bridge,
@@ -80,6 +84,9 @@ public sealed partial class MainWindow : Window
             onWorkspaceCommand: commandId => _ = _dispatcher.Execute(commandId),
             hwndProvider: () => _isClosed ? IntPtr.Zero : WindowNative.GetWindowHandle(this),
             onSelectionChanged: OnViewerSelectionChanged);
+        InactiveViewerHost.ConfigureEditorHost(
+            onWorkspaceCommand: null,
+            hwndProvider: () => _isClosed ? IntPtr.Zero : WindowNative.GetWindowHandle(this));
         BacklinksRevisionsPanel.AttachCoordinator(_editorCoordinator);
 
         PopulateKindFilters();
@@ -105,6 +112,13 @@ public sealed partial class MainWindow : Window
             presentationMode: _layout.EditorPresentationMode,
             onPresentationModeChanged: mode => _layout.EditorPresentationMode = mode,
             onSelectionChanged: OnViewerSelectionChanged);
+        InactiveViewerHost.ConfigureEditorHost(
+            onWorkspaceCommand: null,
+            hwndProvider: () => _isClosed ? IntPtr.Zero : WindowNative.GetWindowHandle(this),
+            keymapMode: _store.KeymapMode,
+            keymapOverridesJson: _store.KeymapOverridesJson,
+            keymapOverridesLocallyApproved: _store.IsActiveKeymapOverridesLocallyApproved,
+            presentationMode: _layout.EditorPresentationMode);
 
         RefreshAllViews();
         ApplyLayoutVisibility();
@@ -307,12 +321,17 @@ public sealed partial class MainWindow : Window
         _layout.FindReplace.PropertyChanged -= OnFindReplacePropertyChanged;
         _store.SetUiDispatcher(null);
         ContentViewerHost.Clear();
+        InactiveViewerHost.Clear();
     }
 
     private void OnStoreKeymapChanged(FfiKeymapMode mode, string? overridesJson)
     {
         var locallyApproved = _store.IsActiveKeymapOverridesLocallyApproved;
-        DispatchToUiThread(() => ContentViewerHost.SetKeymapConfig(mode, overridesJson, locallyApproved));
+        DispatchToUiThread(() =>
+        {
+            ContentViewerHost.SetKeymapConfig(mode, overridesJson, locallyApproved);
+            InactiveViewerHost.SetKeymapConfig(mode, overridesJson, locallyApproved);
+        });
     }
 
     private void HandleStorePropertyChanged(string? propertyName)
@@ -337,6 +356,10 @@ public sealed partial class MainWindow : Window
                     else if (_store.SelectedItemDetail is { } detail)
                     {
                         ContentViewerHost.DisplayItem(detail, nextContent, _bridge, OnViewerDraftChanged);
+                    }
+                    if (_layout.IsSplitActive)
+                    {
+                        RefreshSplitPanes();
                     }
                 }
                 finally
@@ -449,10 +472,20 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        if (e.PropertyName == nameof(WorkspaceLayoutState.EditorPresentationMode))
+        if (e.PropertyName is nameof(WorkspaceLayoutState.EditorPresentationMode))
         {
             ContentViewerHost.SetMarkdownPresentationMode(_layout.EditorPresentationMode);
+            InactiveViewerHost.SetMarkdownPresentationMode(_layout.EditorPresentationMode);
             RefreshMarkdownModeBar();
+            return;
+        }
+
+        if (e.PropertyName is nameof(WorkspaceLayoutState.SplitOrientation)
+            or nameof(WorkspaceLayoutState.ActiveSplitPaneIndex)
+            or nameof(WorkspaceLayoutState.PrimaryPaneItemId)
+            or nameof(WorkspaceLayoutState.SecondaryPaneItemId))
+        {
+            RefreshSplitPanes();
             return;
         }
 
@@ -644,6 +677,7 @@ public sealed partial class MainWindow : Window
             RefreshEditorAndInspector();
             RefreshNavigationButtons();
             RefreshWorkspaceTabs();
+            RefreshSplitPanes();
             RefreshStatusChrome();
         }
         finally
@@ -952,6 +986,158 @@ public sealed partial class MainWindow : Window
 
     private void OnCloseTabClick(object sender, RoutedEventArgs e) =>
         _dispatcher.Execute("nav.close_tab");
+
+    private void OnActiveSplitPaneFocusClick(object sender, RoutedEventArgs e) =>
+        _dispatcher.FocusSplitPane(_layout.ActiveSplitPaneIndex);
+
+    private void OnInactiveSplitPaneFocusClick(object sender, RoutedEventArgs e) =>
+        _dispatcher.FocusSplitPane(_layout.ActiveSplitPaneIndex == 0 ? 1 : 0);
+
+    private void OnInactiveSplitPanePointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        var inactiveIndex = _layout.ActiveSplitPaneIndex == 0 ? 1 : 0;
+        if (_dispatcher.FocusSplitPane(inactiveIndex))
+        {
+            e.Handled = true;
+        }
+    }
+
+    private void OnCollapseSplitClick(object sender, RoutedEventArgs e) =>
+        _dispatcher.Execute("emacs.delete_other_windows");
+
+    private void OnCloseActiveSplitPaneClick(object sender, RoutedEventArgs e) =>
+        _dispatcher.CloseSplitPane(_layout.ActiveSplitPaneIndex);
+
+    private void OnCloseInactiveSplitPaneClick(object sender, RoutedEventArgs e) =>
+        _dispatcher.CloseSplitPane(_layout.ActiveSplitPaneIndex == 0 ? 1 : 0);
+
+    internal void UpdateSplitPaneThemeBrushes(FfiResolvedTheme theme)
+    {
+        _splitActiveBorderBrush = WinUiThemeResourceManager.CreateBrush(
+            theme.Tokens.Accent,
+            Color.FromArgb(255, 37, 99, 235));
+        _splitInactiveBorderBrush = WinUiThemeResourceManager.CreateBrush(
+            theme.Tokens.Border,
+            Color.FromArgb(255, 228, 228, 231));
+        ActiveSplitPaneBadge.Background = _splitActiveBorderBrush;
+        ActiveSplitPaneBadge.BorderBrush = _splitActiveBorderBrush;
+        ActiveSplitPaneBadgeText.Foreground = WinUiThemeResourceManager.CreateBrush(
+            theme.Tokens.AccentFg,
+            Color.FromArgb(255, 255, 255, 255));
+        RefreshSplitPanes();
+    }
+
+    private void RefreshSplitPanes()
+    {
+        if (IsContentProtected || _layout.SplitOrientation == WorkspaceSplitOrientation.None)
+        {
+            InactiveViewerHost.Clear();
+            InactiveSplitPaneBorder.Visibility = Visibility.Collapsed;
+            ActiveSplitPaneHeader.Visibility = Visibility.Collapsed;
+            ActiveSplitPaneBorder.BorderThickness = new Thickness(0);
+            ActiveSplitPaneBorder.Padding = new Thickness(0);
+            EditorSplitGrid.ColumnSpacing = 0;
+            EditorSplitGrid.RowSpacing = 0;
+            EditorSplitCol0.Width = new GridLength(1, GridUnitType.Star);
+            EditorSplitCol1.Width = new GridLength(0);
+            EditorSplitRow0.Height = new GridLength(1, GridUnitType.Star);
+            EditorSplitRow1.Height = new GridLength(0);
+            Grid.SetRow(ActiveSplitPaneBorder, 0);
+            Grid.SetColumn(ActiveSplitPaneBorder, 0);
+            return;
+        }
+
+        var isHorizontal = _layout.SplitOrientation == WorkspaceSplitOrientation.Right;
+        EditorSplitGrid.ColumnSpacing = isHorizontal ? 8 : 0;
+        EditorSplitGrid.RowSpacing = isHorizontal ? 0 : 8;
+        EditorSplitCol0.Width = new GridLength(1, GridUnitType.Star);
+        EditorSplitCol1.Width = isHorizontal ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
+        EditorSplitRow0.Height = new GridLength(1, GridUnitType.Star);
+        EditorSplitRow1.Height = isHorizontal ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
+
+        var activeIndex = _layout.ActiveSplitPaneIndex == 1 ? 1 : 0;
+        var inactiveIndex = activeIndex == 0 ? 1 : 0;
+
+        Grid.SetRow(ActiveSplitPaneBorder, isHorizontal ? 0 : activeIndex);
+        Grid.SetColumn(ActiveSplitPaneBorder, isHorizontal ? activeIndex : 0);
+        Grid.SetRow(InactiveSplitPaneBorder, isHorizontal ? 0 : inactiveIndex);
+        Grid.SetColumn(InactiveSplitPaneBorder, isHorizontal ? inactiveIndex : 0);
+
+        ActiveSplitPaneHeader.Visibility = Visibility.Visible;
+        ActiveSplitPaneBorder.BorderThickness = new Thickness(1.5);
+        ActiveSplitPaneBorder.CornerRadius = new CornerRadius(6);
+        ActiveSplitPaneBorder.Padding = new Thickness(4);
+        ActiveSplitPaneBorder.BorderBrush = _splitActiveBorderBrush ?? new SolidColorBrush(Color.FromArgb(255, 37, 99, 235));
+
+        InactiveSplitPaneBorder.Visibility = Visibility.Visible;
+        InactiveSplitPaneBorder.BorderThickness = new Thickness(1);
+        InactiveSplitPaneBorder.CornerRadius = new CornerRadius(6);
+        InactiveSplitPaneBorder.Padding = new Thickness(4);
+        if (_splitInactiveBorderBrush is not null)
+        {
+            InactiveSplitPaneBorder.BorderBrush = _splitInactiveBorderBrush;
+        }
+
+        ActiveSplitPaneTitleText.Text = $"Pane {activeIndex + 1}: {_layout.GetSplitPaneTitle(activeIndex)}";
+        InactiveSplitPaneTitleText.Text = $"Pane {inactiveIndex + 1}: {_layout.GetSplitPaneTitle(inactiveIndex)}";
+
+        var inactiveItemId = _layout.InactiveSplitPaneItemId;
+        if (string.IsNullOrWhiteSpace(inactiveItemId))
+        {
+            InactiveViewerHost.Clear();
+            InactiveViewerHost.Visibility = Visibility.Collapsed;
+            InactivePaneEmptyText.Text = "Click this pane and select an item to view it here.";
+            InactivePaneEmptyText.Visibility = Visibility.Visible;
+            return;
+        }
+
+        var detail = ResolveSplitPaneItemDetail(inactiveItemId);
+        if (detail is null)
+        {
+            InactiveViewerHost.Clear();
+            InactiveViewerHost.Visibility = Visibility.Collapsed;
+            InactivePaneEmptyText.Text = "Click this pane and select an item to view it here.";
+            InactivePaneEmptyText.Visibility = Visibility.Visible;
+            return;
+        }
+
+        if (detail.Item.DecryptionLocked || (_store.IsVaultProtectedItem(detail.Item) && !_store.IsVaultCurrentlyUnlocked))
+        {
+            InactiveViewerHost.Clear();
+            InactiveViewerHost.Visibility = Visibility.Collapsed;
+            InactivePaneEmptyText.Text = "Item is locked. Unlock Privacy Vault to view.";
+            InactivePaneEmptyText.Visibility = Visibility.Visible;
+            return;
+        }
+
+        InactivePaneEmptyText.Visibility = Visibility.Collapsed;
+        InactiveViewerHost.Visibility = Visibility.Visible;
+        var content = string.Equals(detail.Item.Id, _layout.SelectedItemId, StringComparison.Ordinal)
+            ? _store.DraftContent
+            : (detail.Item.ContentInline ?? string.Empty);
+        InactiveViewerHost.DisplayItem(detail, content, _bridge, null);
+    }
+
+    private FfiItemDetail? ResolveSplitPaneItemDetail(string itemId)
+    {
+        if (_store.SelectedItemDetail is { } selected && string.Equals(selected.Item.Id, itemId, StringComparison.Ordinal))
+        {
+            return selected;
+        }
+        try
+        {
+            var detail = _bridge.GetItem(itemId);
+            if (detail is null || (detail.Item.DeletedAt is not null && !_store.TrashOnlyFilter))
+            {
+                return null;
+            }
+            return detail;
+        }
+        catch
+        {
+            return null;
+        }
+    }
 
     private void RefreshNavigationButtons()
     {
@@ -1881,6 +2067,10 @@ public sealed partial class MainWindow : Window
         {
             _store.UpdateDraft(TitleTextBox.Text, _store.DraftContent);
             RefreshWorkspaceTabs();
+            if (_layout.IsSplitActive)
+            {
+                RefreshSplitPanes();
+            }
         }
         finally
         {
@@ -1898,6 +2088,11 @@ public sealed partial class MainWindow : Window
         try
         {
             _store.UpdateDraft(TitleTextBox.Text, nextContent);
+            if (_layout.IsSplitActive
+                && string.Equals(_layout.InactiveSplitPaneItemId, _layout.SelectedItemId, StringComparison.Ordinal))
+            {
+                RefreshSplitPanes();
+            }
         }
         finally
         {

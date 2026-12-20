@@ -40,6 +40,8 @@ public sealed partial class MainWindow
         }
         WinUiThemeResourceManager.ApplyToWindow(this, RootGrid, theme);
         ContentViewerHost.SetTheme(theme);
+        InactiveViewerHost.SetTheme(theme);
+        UpdateSplitPaneThemeBrushes(theme);
         TitleTextBox.FontFamily = new FontFamily(
             CustomThemeDraft.ResolveWindowsFontFamilyName(theme.Typography.UiFont, "Segoe UI Variable Text"));
     }

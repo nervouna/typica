@@ -29,6 +29,13 @@ public enum EditorPresentationMode
     Split
 }
 
+public enum WorkspaceSplitOrientation
+{
+    None,
+    Below,
+    Right
+}
+
 public sealed class EditorFindReplaceState : INotifyPropertyChanged
 {
     private readonly WorkspaceLayoutState _layout;
@@ -593,6 +600,13 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
     private readonly List<string> _navigationForwardStack = new();
     private IReadOnlyList<string> _navigationForwardStackSnapshot = Array.Empty<string>();
     private readonly Dictionary<string, string> _tabTitlesByItemId = new(StringComparer.Ordinal);
+    private WorkspaceSplitOrientation _splitOrientation = WorkspaceSplitOrientation.None;
+    private int _activeSplitPaneIndex;
+    private string? _primaryPaneItemId;
+    private string? _secondaryPaneItemId;
+    private (string? ItemId, int SelectionStart, int SelectionLength) _primaryPaneSelection;
+    private (string? ItemId, int SelectionStart, int SelectionLength) _secondaryPaneSelection;
+    private bool _isApplyingSplitPaneTransition;
 
     public WorkspaceLayoutState(double initialWidth = 1280.0)
     {
@@ -684,8 +698,77 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
     public string? SelectedItemId
     {
         get => _selectedItemId;
-        private set => SetField(ref _selectedItemId, value);
+        private set
+        {
+            if (SetField(ref _selectedItemId, value))
+            {
+                OnPropertyChanged(nameof(ActiveSplitPaneItemId));
+            }
+        }
     }
+
+    public WorkspaceSplitOrientation SplitOrientation
+    {
+        get => _splitOrientation;
+        private set
+        {
+            if (SetField(ref _splitOrientation, value))
+            {
+                OnPropertyChanged(nameof(IsSplitActive));
+                OnPropertyChanged(nameof(ActiveSplitPaneItemId));
+                OnPropertyChanged(nameof(InactiveSplitPaneItemId));
+            }
+        }
+    }
+
+    public bool IsSplitActive => _splitOrientation != WorkspaceSplitOrientation.None;
+
+    public int ActiveSplitPaneIndex
+    {
+        get => _activeSplitPaneIndex;
+        private set
+        {
+            if (SetField(ref _activeSplitPaneIndex, value))
+            {
+                OnPropertyChanged(nameof(ActiveSplitPaneItemId));
+                OnPropertyChanged(nameof(InactiveSplitPaneItemId));
+            }
+        }
+    }
+
+    public string? PrimaryPaneItemId
+    {
+        get => _primaryPaneItemId;
+        private set
+        {
+            if (SetField(ref _primaryPaneItemId, value))
+            {
+                OnPropertyChanged(nameof(ActiveSplitPaneItemId));
+                OnPropertyChanged(nameof(InactiveSplitPaneItemId));
+            }
+        }
+    }
+
+    public string? SecondaryPaneItemId
+    {
+        get => _secondaryPaneItemId;
+        private set
+        {
+            if (SetField(ref _secondaryPaneItemId, value))
+            {
+                OnPropertyChanged(nameof(ActiveSplitPaneItemId));
+                OnPropertyChanged(nameof(InactiveSplitPaneItemId));
+            }
+        }
+    }
+
+    public string? ActiveSplitPaneItemId => IsSplitActive
+        ? (_activeSplitPaneIndex == 0 ? _primaryPaneItemId : _secondaryPaneItemId)
+        : _selectedItemId;
+
+    public string? InactiveSplitPaneItemId => IsSplitActive
+        ? (_activeSplitPaneIndex == 0 ? _secondaryPaneItemId : _primaryPaneItemId)
+        : null;
 
     public WorkspacePaneFocus? FocusedPane
     {
@@ -993,6 +1076,13 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
             _tabTitlesByItemId.Clear();
             OnPropertyChanged(nameof(TabTitlesByItemId));
         }
+
+        SplitOrientation = WorkspaceSplitOrientation.None;
+        ActiveSplitPaneIndex = 0;
+        PrimaryPaneItemId = null;
+        SecondaryPaneItemId = null;
+        _primaryPaneSelection = default;
+        _secondaryPaneSelection = default;
     }
 
     public T WithoutHistoryRecording<T>(Func<T> body)
@@ -1060,6 +1150,7 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
 
             if (!string.Equals(targetId, _selectedItemId, StringComparison.Ordinal))
             {
+                ClearPaneItemMatching(targetId);
                 return true;
             }
 
@@ -1084,6 +1175,7 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
 
                 if (accepted)
                 {
+                    ClearInactivePaneItemMatching(targetId);
                     TrimAdjacentTopHistoryMatchingCurrentSelection();
                     return true;
                 }
@@ -1094,17 +1186,23 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
 
             return WithoutHistoryRecording(() =>
             {
+                bool cleared;
                 if (selectHandler is not null)
                 {
-                    return selectHandler(null);
+                    cleared = selectHandler(null);
                 }
-                if (_attachedStore is not null)
+                else if (_attachedStore is not null)
                 {
                     _attachedStore.SelectItem(null);
-                    return _attachedStore.SelectedItemDetail is null;
+                    cleared = _attachedStore.SelectedItemDetail is null;
                 }
-                SelectedItemId = null;
-                return true;
+                else
+                {
+                    SelectedItemId = null;
+                    cleared = true;
+                }
+                ClearInactivePaneItemMatching(targetId);
+                return cleared;
             });
         }
 
@@ -1120,17 +1218,23 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
 
         return WithoutHistoryRecording(() =>
         {
+            bool cleared;
             if (selectHandler is not null)
             {
-                return selectHandler(null);
+                cleared = selectHandler(null);
             }
-            if (_attachedStore is not null)
+            else if (_attachedStore is not null)
             {
                 _attachedStore.SelectItem(null);
-                return _attachedStore.SelectedItemDetail is null;
+                cleared = _attachedStore.SelectedItemDetail is null;
             }
-            SelectedItemId = null;
-            return true;
+            else
+            {
+                SelectedItemId = null;
+                cleared = true;
+            }
+            ClearInactivePaneItemMatching(targetId);
+            return cleared;
         });
     }
 
@@ -1209,6 +1313,7 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
 
         var tabsChanged = _openTabItemIds.RemoveAll(id => string.Equals(id, itemId, StringComparison.Ordinal)) > 0;
         var titleRemoved = _tabTitlesByItemId.Remove(itemId);
+        ClearPaneItemMatching(itemId);
         var backChanged = FilterHistoryInPlace(_navigationBackStack, itemId);
         var forwardChanged = FilterHistoryInPlace(_navigationForwardStack, itemId);
 
@@ -1230,6 +1335,323 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
         }
 
         TrimAdjacentTopHistoryMatchingCurrentSelection();
+    }
+
+    public string GetSplitPaneTitle(int paneIndex)
+    {
+        var itemId = paneIndex == 0
+            ? _primaryPaneItemId
+            : paneIndex == 1 ? _secondaryPaneItemId : null;
+        if (string.IsNullOrWhiteSpace(itemId))
+        {
+            return "Empty";
+        }
+        if (_attachedStore is not null)
+        {
+            if ((_attachedStore.IsVaultLockedScreenActive || !_attachedStore.IsVaultCurrentlyUnlocked)
+                && _attachedStore.IsItemIdVaultIsolated(itemId))
+            {
+                return "Locked Item";
+            }
+            if (_attachedStore.SelectedItemDetail is { } selected
+                && string.Equals(selected.Item.Id, itemId, StringComparison.Ordinal)
+                && selected.Item.DecryptionLocked)
+            {
+                return "Locked Item";
+            }
+        }
+        return GetTabTitle(itemId);
+    }
+
+    public bool SplitWindowBelow() => ApplySplit(WorkspaceSplitOrientation.Below);
+
+    public bool SplitWindowRight() => ApplySplit(WorkspaceSplitOrientation.Right);
+
+    public bool DeleteOtherWindows(Func<string?, bool>? selectHandler = null)
+    {
+        if (_splitOrientation == WorkspaceSplitOrientation.None
+            || IsLayoutAppLocked()
+            || _attachedStore?.IsVaultLockedScreenActive == true)
+        {
+            return false;
+        }
+
+        SaveActiveSplitPaneSelection();
+        var survivingPaneIndex = _activeSplitPaneIndex;
+        var survivingItemId = survivingPaneIndex == 0
+            ? (_primaryPaneItemId ?? _selectedItemId)
+            : (_secondaryPaneItemId ?? _selectedItemId);
+        var survivingSelection = survivingPaneIndex == 0
+            ? _primaryPaneSelection
+            : _secondaryPaneSelection;
+        if (!string.Equals(survivingSelection.ItemId, survivingItemId, StringComparison.Ordinal))
+        {
+            survivingSelection = (survivingItemId, 0, 0);
+        }
+
+        SplitOrientation = WorkspaceSplitOrientation.None;
+        ActiveSplitPaneIndex = 0;
+        PrimaryPaneItemId = survivingItemId;
+        SecondaryPaneItemId = null;
+        _primaryPaneSelection = survivingSelection;
+        _secondaryPaneSelection = default;
+
+        ApplySplitPaneSelection(survivingItemId, 0, selectHandler);
+        FocusActiveEditorPane();
+        return true;
+    }
+
+    public bool OtherWindow(Func<string?, bool>? selectHandler = null)
+    {
+        if (_splitOrientation == WorkspaceSplitOrientation.None
+            || IsLayoutAppLocked()
+            || _attachedStore?.IsVaultLockedScreenActive == true)
+        {
+            return false;
+        }
+
+        var nextIndex = _activeSplitPaneIndex == 0 ? 1 : 0;
+        return FocusSplitPane(nextIndex, selectHandler);
+    }
+
+    public bool FocusSplitPane(int index, Func<string?, bool>? selectHandler = null)
+    {
+        if (_splitOrientation == WorkspaceSplitOrientation.None
+            || (index != 0 && index != 1)
+            || IsLayoutAppLocked()
+            || _attachedStore?.IsVaultLockedScreenActive == true)
+        {
+            return false;
+        }
+
+        var targetItemId = index == 0 ? _primaryPaneItemId : _secondaryPaneItemId;
+        if (_activeSplitPaneIndex == index)
+        {
+            FocusActiveEditorPane();
+            return true;
+        }
+
+        SaveActiveSplitPaneSelection();
+        ActiveSplitPaneIndex = index;
+        ApplySplitPaneSelection(targetItemId, index, selectHandler);
+        FocusActiveEditorPane();
+        return true;
+    }
+
+    public bool CloseSplitPane(int index, Func<string?, bool>? selectHandler = null)
+    {
+        if (_splitOrientation == WorkspaceSplitOrientation.None
+            || (index != 0 && index != 1)
+            || IsLayoutAppLocked()
+            || _attachedStore?.IsVaultLockedScreenActive == true)
+        {
+            return false;
+        }
+
+        SaveActiveSplitPaneSelection();
+        var survivingPaneIndex = index == 0 ? 1 : 0;
+        var survivingItemId = survivingPaneIndex == 0 ? _primaryPaneItemId : _secondaryPaneItemId;
+        var survivingSelection = survivingPaneIndex == 0
+            ? _primaryPaneSelection
+            : _secondaryPaneSelection;
+        if (!string.Equals(survivingSelection.ItemId, survivingItemId, StringComparison.Ordinal))
+        {
+            survivingSelection = (survivingItemId, 0, 0);
+        }
+
+        SplitOrientation = WorkspaceSplitOrientation.None;
+        ActiveSplitPaneIndex = 0;
+        PrimaryPaneItemId = survivingItemId;
+        SecondaryPaneItemId = null;
+        _primaryPaneSelection = survivingSelection;
+        _secondaryPaneSelection = default;
+
+        ApplySplitPaneSelection(survivingItemId, 0, selectHandler);
+        FocusActiveEditorPane();
+        return true;
+    }
+
+    private bool ApplySplit(WorkspaceSplitOrientation orientation)
+    {
+        if (orientation == WorkspaceSplitOrientation.None
+            || IsLayoutAppLocked()
+            || _attachedStore?.IsVaultLockedScreenActive == true)
+        {
+            return false;
+        }
+
+        if (_splitOrientation == WorkspaceSplitOrientation.None)
+        {
+            PrimaryPaneItemId = _selectedItemId;
+            SecondaryPaneItemId = _selectedItemId;
+            ActiveSplitPaneIndex = 0;
+            var snapshot = (_selectedItemId, _editorSelectionStart, _editorSelectionLength);
+            _primaryPaneSelection = snapshot;
+            _secondaryPaneSelection = snapshot;
+        }
+        else
+        {
+            SaveActiveSplitPaneSelection();
+        }
+
+        SplitOrientation = orientation;
+        FocusActiveEditorPane();
+        return true;
+    }
+
+    private void ApplySplitPaneSelection(
+        string? targetItemId,
+        int paneIndex,
+        Func<string?, bool>? selectHandler)
+    {
+        var targetSelection = paneIndex == 0 ? _primaryPaneSelection : _secondaryPaneSelection;
+        var previousSplitTransition = _isApplyingSplitPaneTransition;
+        _isApplyingSplitPaneTransition = true;
+        try
+        {
+            if (string.Equals(_selectedItemId, targetItemId, StringComparison.Ordinal)
+                && string.Equals(_attachedStore?.SelectedItemDetail?.Item.Id, targetItemId, StringComparison.Ordinal))
+            {
+                RestoreEditorSelection(targetSelection, targetItemId);
+                return;
+            }
+
+            var accepted = WithoutHistoryRecording(() =>
+            {
+                if (selectHandler is not null)
+                {
+                    return selectHandler(targetItemId);
+                }
+                if (_attachedStore is not null)
+                {
+                    if (string.IsNullOrWhiteSpace(targetItemId))
+                    {
+                        _attachedStore.SelectItem(null);
+                        return _attachedStore.SelectedItemDetail is null;
+                    }
+                    if (!_attachedStore.IsItemSelectable(targetItemId))
+                    {
+                        return false;
+                    }
+                    _attachedStore.SelectItem(targetItemId);
+                    return string.Equals(_attachedStore.SelectedItemDetail?.Item.Id, targetItemId, StringComparison.Ordinal);
+                }
+                SelectedItemId = targetItemId;
+                return true;
+            });
+
+            if (accepted)
+            {
+                RestoreEditorSelection(targetSelection, targetItemId);
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(targetItemId))
+            {
+                if (paneIndex == 0)
+                {
+                    PrimaryPaneItemId = null;
+                    _primaryPaneSelection = default;
+                }
+                else
+                {
+                    SecondaryPaneItemId = null;
+                    _secondaryPaneSelection = default;
+                }
+                RemoveItemFromNavigation(targetItemId);
+                WithoutHistoryRecording(() =>
+                {
+                    if (selectHandler is not null)
+                    {
+                        return selectHandler(null);
+                    }
+                    if (_attachedStore is not null)
+                    {
+                        _attachedStore.SelectItem(null);
+                        return _attachedStore.SelectedItemDetail is null;
+                    }
+                    SelectedItemId = null;
+                    return true;
+                });
+                SetEditorSelection(0, 0);
+            }
+        }
+        finally
+        {
+            _isApplyingSplitPaneTransition = previousSplitTransition;
+        }
+    }
+
+    private void SaveActiveSplitPaneSelection()
+    {
+        var paneIndex = IsSplitActive ? _activeSplitPaneIndex : 0;
+        var paneItemId = IsSplitActive
+            ? (paneIndex == 0 ? _primaryPaneItemId : _secondaryPaneItemId)
+            : _selectedItemId;
+        var snapshot = (paneItemId, _editorSelectionStart, _editorSelectionLength);
+        if (paneIndex == 0)
+        {
+            _primaryPaneSelection = snapshot;
+        }
+        else if (paneIndex == 1)
+        {
+            _secondaryPaneSelection = snapshot;
+        }
+    }
+
+    private void RestoreEditorSelection(
+        (string? ItemId, int SelectionStart, int SelectionLength) selection,
+        string? expectedItemId)
+    {
+        if (expectedItemId is not null && string.Equals(selection.ItemId, expectedItemId, StringComparison.Ordinal))
+        {
+            SetEditorSelection(selection.SelectionStart, selection.SelectionLength);
+        }
+        else
+        {
+            SetEditorSelection(0, 0);
+        }
+    }
+
+    private void FocusActiveEditorPane()
+    {
+        IsSearchFocused = false;
+        IsEditorFocused = CanFocusEditor();
+        if (Breakpoint == WorkspaceBreakpoint.Narrow)
+        {
+            IsSidebarVisible = false;
+            IsInspectorVisible = false;
+        }
+        FocusedPane = WorkspacePaneFocus.Editor;
+        FocusRequestToken = unchecked(_focusRequestToken + 1);
+    }
+
+    private void ClearPaneItemMatching(string itemId)
+    {
+        if (string.Equals(_primaryPaneItemId, itemId, StringComparison.Ordinal))
+        {
+            PrimaryPaneItemId = null;
+            _primaryPaneSelection = default;
+        }
+        if (string.Equals(_secondaryPaneItemId, itemId, StringComparison.Ordinal))
+        {
+            SecondaryPaneItemId = null;
+            _secondaryPaneSelection = default;
+        }
+    }
+
+    private void ClearInactivePaneItemMatching(string itemId)
+    {
+        if (_activeSplitPaneIndex == 0 && string.Equals(_secondaryPaneItemId, itemId, StringComparison.Ordinal))
+        {
+            SecondaryPaneItemId = null;
+            _secondaryPaneSelection = default;
+        }
+        else if (_activeSplitPaneIndex == 1 && string.Equals(_primaryPaneItemId, itemId, StringComparison.Ordinal))
+        {
+            PrimaryPaneItemId = null;
+            _primaryPaneSelection = default;
+        }
     }
 
     public void ToggleEditorPreview()
@@ -1531,6 +1953,46 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
         }
 
         SelectedItemId = nextId;
+        if (IsSplitActive)
+        {
+            if (changed)
+            {
+                if (_activeSplitPaneIndex == 0)
+                {
+                    PrimaryPaneItemId = nextId;
+                }
+                else
+                {
+                    SecondaryPaneItemId = nextId;
+                }
+            }
+        }
+        else
+        {
+            PrimaryPaneItemId = nextId;
+            SecondaryPaneItemId = null;
+            ActiveSplitPaneIndex = 0;
+        }
+
+        if (changed && !_isApplyingSplitPaneTransition)
+        {
+            if (IsSplitActive)
+            {
+                if (_activeSplitPaneIndex == 0)
+                {
+                    _primaryPaneSelection = (nextId, 0, 0);
+                }
+                else
+                {
+                    _secondaryPaneSelection = (nextId, 0, 0);
+                }
+            }
+            else
+            {
+                _primaryPaneSelection = (nextId, 0, 0);
+                _secondaryPaneSelection = default;
+            }
+        }
 
         if (nextId is not null)
         {
@@ -1585,6 +2047,14 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
         if (_selectedItemId is not null)
         {
             trackedIds.Add(_selectedItemId);
+        }
+        if (_primaryPaneItemId is not null)
+        {
+            trackedIds.Add(_primaryPaneItemId);
+        }
+        if (_secondaryPaneItemId is not null)
+        {
+            trackedIds.Add(_secondaryPaneItemId);
         }
 
         var titlesUpdated = false;
@@ -1649,13 +2119,27 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
 
     private void SanitizeVaultTabTitles()
     {
-        if (_attachedStore is null || _openTabItemIds.Count == 0)
+        if (_attachedStore is null)
+        {
+            return;
+        }
+
+        var trackedIds = new HashSet<string>(_openTabItemIds, StringComparer.Ordinal);
+        if (_primaryPaneItemId is not null)
+        {
+            trackedIds.Add(_primaryPaneItemId);
+        }
+        if (_secondaryPaneItemId is not null)
+        {
+            trackedIds.Add(_secondaryPaneItemId);
+        }
+        if (trackedIds.Count == 0)
         {
             return;
         }
 
         var changed = false;
-        foreach (var tabId in _openTabItemIds)
+        foreach (var tabId in trackedIds)
         {
             if (_attachedStore.TryGetItemDetail(tabId) is { } detail && !detail.Item.DecryptionLocked)
             {
