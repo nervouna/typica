@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use typica_keymap::{
-    CommandDescriptor, CommandInvocation, CommandRegistry, KeyCode, KeyEvent, KeyResolution,
-    KeymapEngine, KeymapMode, KeymapOverrides, Modifiers, VimMode,
+    CommandDescriptor, CommandId, CommandInvocation, CommandRegistry, KeyCode, KeyEvent,
+    KeyResolution, KeymapEngine, KeymapMode, KeymapOverrides, Modifiers, VimMode,
 };
 
 use crate::error::LinuxCoreError;
@@ -54,6 +54,21 @@ pub fn translate_gdk_keyval(keyval: u32, modifiers: KeyModifiers) -> Option<KeyE
         _ => return None,
     };
     Some(KeyEvent::new(code, modifiers.into()))
+}
+
+pub fn resolve_tab_navigation_shortcut(keyval: u32, modifiers: KeyModifiers) -> Option<CommandId> {
+    if !modifiers.ctrl || modifiers.alt || modifiers.meta {
+        return None;
+    }
+    let event = translate_gdk_keyval(keyval, modifiers)?;
+    if event.code != KeyCode::Tab {
+        return None;
+    }
+    if keyval == 0xfe20 || event.modifiers.shift {
+        Some(CommandId::NavPrevTab)
+    } else {
+        Some(CommandId::NavNextTab)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
