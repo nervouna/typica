@@ -16,6 +16,7 @@ struct LastFindChar {
 #[derive(Debug, Clone, PartialEq)]
 struct RepeatableEdit {
     invocation: CommandInvocation,
+    visual_char_len: Option<usize>,
     deleted_before_insert: usize,
     deleted_after_insert: usize,
     inserted_text: Option<String>,
@@ -24,6 +25,7 @@ struct RepeatableEdit {
 #[derive(Debug, Clone, PartialEq)]
 struct InsertRecordingSession {
     entry_invocation: CommandInvocation,
+    visual_char_len: Option<usize>,
     is_mutating_entry: bool,
     start_buffer: String,
     start_cursor: usize,
@@ -163,14 +165,27 @@ impl VimEditorState {
                 };
                 if is_mutating_ok {
                     let mut recorded_inv = effective_inv.clone();
+                    let mut visual_char_len = None;
                     if matches!(previous_vim_mode, VimMode::VisualLine)
                         && recorded_inv.target == Some(CommandTarget::Line)
                     {
                         let lines = count_lines_in_selection(text, cursor_char, selection_len);
                         recorded_inv.count = lines as u32;
+                    } else if previous_vim_mode == VimMode::Visual
+                        && recorded_inv.target.is_none()
+                        && selection_len > 0
+                    {
+                        let total = text.chars().count();
+                        let start = cursor_char.min(total);
+                        let end = start.saturating_add(selection_len).min(total);
+                        let len = end.saturating_sub(start);
+                        if len > 0 {
+                            visual_char_len = Some(len);
+                        }
                     }
                     self.last_repeatable_edit = Some(RepeatableEdit {
                         invocation: recorded_inv.clone(),
+                        visual_char_len,
                         deleted_before_insert: 0,
                         deleted_after_insert: 0,
                         inserted_text: (op == VimOperator::Change).then(String::new),
@@ -181,6 +196,7 @@ impl VimEditorState {
                     {
                         self.begin_insert_recording(
                             &recorded_inv,
+                            visual_char_len,
                             true,
                             &t.content,
                             t.cursor_offset,
@@ -199,6 +215,8 @@ impl VimEditorState {
                 let next_pos = if previous_vim_mode == VimMode::Insert {
                     self.finish_insert_recording(text, pos);
                     retreat_cursor_after_leaving_insert(&chars, pos)
+                } else if matches!(previous_vim_mode, VimMode::Visual | VimMode::VisualLine) {
+                    self.visual_head.unwrap_or(pos).min(chars.len())
                 } else {
                     pos
                 };
@@ -214,7 +232,7 @@ impl VimEditorState {
                 let chars: Vec<char> = text.chars().collect();
                 let pos = cursor_char.min(chars.len());
                 if keymap_mode == KeymapMode::Vim && !self.is_replaying_repeat {
-                    self.begin_insert_recording(invocation, false, text, pos);
+                    self.begin_insert_recording(invocation, None, false, text, pos);
                 }
                 VimEditorOutcome {
                     handled: true,
@@ -231,7 +249,7 @@ impl VimEditorState {
                     pos += 1;
                 }
                 if keymap_mode == KeymapMode::Vim && !self.is_replaying_repeat {
-                    self.begin_insert_recording(invocation, false, text, pos);
+                    self.begin_insert_recording(invocation, None, false, text, pos);
                 }
                 VimEditorOutcome {
                     handled: true,
@@ -244,7 +262,7 @@ impl VimEditorState {
                 let chars: Vec<char> = text.chars().collect();
                 let pos = first_non_blank_at(&chars, cursor_char.min(chars.len()));
                 if keymap_mode == KeymapMode::Vim && !self.is_replaying_repeat {
-                    self.begin_insert_recording(invocation, false, text, pos);
+                    self.begin_insert_recording(invocation, None, false, text, pos);
                 }
                 VimEditorOutcome {
                     handled: true,
@@ -257,7 +275,7 @@ impl VimEditorState {
                 let chars: Vec<char> = text.chars().collect();
                 let pos = line_content_end_at(&chars, cursor_char.min(chars.len()));
                 if keymap_mode == KeymapMode::Vim && !self.is_replaying_repeat {
-                    self.begin_insert_recording(invocation, false, text, pos);
+                    self.begin_insert_recording(invocation, None, false, text, pos);
                 }
                 VimEditorOutcome {
                     handled: true,
@@ -294,11 +312,12 @@ impl VimEditorState {
                 if keymap_mode == KeymapMode::Vim && !self.is_replaying_repeat {
                     self.last_repeatable_edit = Some(RepeatableEdit {
                         invocation: invocation.clone(),
+                        visual_char_len: None,
                         deleted_before_insert: 0,
                         deleted_after_insert: 0,
                         inserted_text: Some(String::new()),
                     });
-                    self.begin_insert_recording(invocation, true, &updated, new_cursor);
+                    self.begin_insert_recording(invocation, None, true, &updated, new_cursor);
                 }
                 VimEditorOutcome {
                     handled: true,
@@ -335,11 +354,12 @@ impl VimEditorState {
                 if keymap_mode == KeymapMode::Vim && !self.is_replaying_repeat {
                     self.last_repeatable_edit = Some(RepeatableEdit {
                         invocation: invocation.clone(),
+                        visual_char_len: None,
                         deleted_before_insert: 0,
                         deleted_after_insert: 0,
                         inserted_text: Some(String::new()),
                     });
-                    self.begin_insert_recording(invocation, true, &updated, new_cursor);
+                    self.begin_insert_recording(invocation, None, true, &updated, new_cursor);
                 }
                 VimEditorOutcome {
                     handled: true,
@@ -802,6 +822,7 @@ impl VimEditorState {
     fn begin_insert_recording(
         &mut self,
         entry_invocation: &CommandInvocation,
+        visual_char_len: Option<usize>,
         is_mutating_entry: bool,
         buffer_text: &str,
         cursor_char: usize,
@@ -811,6 +832,7 @@ impl VimEditorState {
         }
         self.pending_insert_session = Some(InsertRecordingSession {
             entry_invocation: entry_invocation.clone(),
+            visual_char_len,
             is_mutating_entry,
             start_buffer: buffer_text.to_string(),
             start_cursor: cursor_char,
@@ -837,6 +859,7 @@ impl VimEditorState {
         {
             self.last_repeatable_edit = Some(RepeatableEdit {
                 invocation: session.entry_invocation,
+                visual_char_len: session.visual_char_len,
                 deleted_before_insert: deleted_before,
                 deleted_after_insert: deleted_after,
                 inserted_text: Some(inserted_text),
@@ -848,6 +871,7 @@ impl VimEditorState {
         if !self.is_replaying_repeat {
             self.last_repeatable_edit = Some(RepeatableEdit {
                 invocation: invocation.clone(),
+                visual_char_len: None,
                 deleted_before_insert: 0,
                 deleted_after_insert: 0,
                 inserted_text: None,
@@ -901,15 +925,25 @@ impl VimEditorState {
         if has_explicit_count {
             replayed.count = repeat_count.max(1) as u32;
         }
+        let (replay_prev_mode, replay_sel_len) = if let Some(char_len) = edit.visual_char_len {
+            let len = if has_explicit_count {
+                repeat_count.max(1)
+            } else {
+                char_len
+            };
+            (VimMode::Visual, len)
+        } else {
+            (previous_vim_mode, selection_len)
+        };
 
         let Some(ref inserted) = edit.inserted_text else {
             return self.execute_inner(
                 text,
                 cursor_char,
-                selection_len,
+                replay_sel_len,
                 editable,
                 keymap_mode,
-                previous_vim_mode,
+                replay_prev_mode,
                 VimMode::Normal,
                 &replayed,
             );
@@ -919,10 +953,10 @@ impl VimEditorState {
             let first = self.execute_inner(
                 text,
                 cursor_char,
-                selection_len,
+                replay_sel_len,
                 editable,
                 keymap_mode,
-                VimMode::Normal,
+                replay_prev_mode,
                 VimMode::Insert,
                 &replayed,
             );
@@ -1083,7 +1117,12 @@ impl VimEditorState {
         };
 
         let is_empty_range = range_end <= range_start;
-        if is_empty_range && !matches!(op, VimOperator::Indent | VimOperator::Outdent) {
+        if is_empty_range
+            && !matches!(
+                op,
+                VimOperator::Change | VimOperator::Indent | VimOperator::Outdent
+            )
+        {
             return VimEditorOutcome {
                 handled: true,
                 ..Default::default()
@@ -1154,22 +1193,35 @@ impl VimEditorState {
                         next_cursor_raw.min(updated_chars.len())
                     };
                 let updated: String = updated_chars.into_iter().collect();
+                let edits = if del_end > del_start {
+                    vec![TextBufferEdit {
+                        char_start: del_start,
+                        char_end: del_end,
+                        replacement: String::new(),
+                    }]
+                } else {
+                    Vec::new()
+                };
                 let mut outcome = VimEditorOutcome {
                     handled: true,
                     transform: Some(TextBufferTransform {
                         content: updated,
                         cursor_offset: next_cursor,
                         selection_len: 0,
-                        edits: vec![TextBufferEdit {
-                            char_start: del_start,
-                            char_end: del_end,
-                            replacement: String::new(),
-                        }],
+                        edits,
                         changed: del_end > del_start,
                     }),
                     ..Default::default()
                 };
-                self.apply_register_store(invocation.register, reg_text, kind, false, &mut outcome);
+                if !reg_text.is_empty() {
+                    self.apply_register_store(
+                        invocation.register,
+                        reg_text,
+                        kind,
+                        false,
+                        &mut outcome,
+                    );
+                }
                 outcome
             }
             VimOperator::Indent | VimOperator::Outdent => {

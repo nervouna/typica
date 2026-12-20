@@ -557,3 +557,88 @@ fn vim_text_objects_visual_mode_repeat_find_and_change_motions_work() {
     h_o2.editor.sync_mode(VimMode::Visual);
     h_o2.editor.clear_transient_state();
 }
+
+#[test]
+fn vim_characterwise_visual_delete_change_and_indent_dot_repeat() {
+    let mut hd = VimHarness::new("abcdef ghi", 0);
+    hd.press_str("v2ld");
+    assert_eq!(hd.text, "def ghi");
+    assert_eq!(hd.cursor, 0);
+    hd.press_str(".");
+    assert_eq!(hd.text, " ghi");
+    assert_eq!(hd.cursor, 0);
+
+    let mut hc = VimHarness::new("abcdef ghijkl", 0);
+    hc.press_str("v2lc");
+    hc.press_str("XYZ");
+    hc.press(esc());
+    assert_eq!(hc.text, "XYZdef ghijkl");
+    assert_eq!(hc.cursor, 2);
+    hc.press_str("w.");
+    assert_eq!(hc.text, "XYZdef XYZjkl");
+    assert_eq!(hc.cursor, 9);
+
+    let mut hi = VimHarness::new("one\ntwo\nthree", 0);
+    hi.press_str("v2l>");
+    assert_eq!(hi.text, "  one\ntwo\nthree");
+    hi.press_str("j0.");
+    assert_eq!(hi.text, "  one\n  two\nthree");
+
+    let mut him = VimHarness::new("one\ntwo\nthree\nfour", 0);
+    him.press_str("vj>");
+    assert_eq!(him.text, "  one\n  two\nthree\nfour");
+    him.press_str("2j.");
+    assert_eq!(him.text, "  one\n  two\n  three\n  four");
+}
+
+#[test]
+fn vim_change_empty_text_objects_positions_cursor_and_records_repeat() {
+    let mut hp = VimHarness::new("() ()", 0);
+    hp.press_str("ci(");
+    assert_eq!(hp.controller.vim_mode(), VimMode::Insert);
+    assert_eq!(hp.cursor, 1);
+    hp.press_str("x");
+    hp.press(esc());
+    assert_eq!(hp.text, "(x) ()");
+    assert_eq!(hp.controller.vim_mode(), VimMode::Normal);
+    hp.press_str("f(");
+    hp.press_str(".");
+    assert_eq!(hp.text, "(x) (x)");
+
+    let mut hq = VimHarness::new("\"\" \"\"", 0);
+    hq.press_str("ci\"");
+    assert_eq!(hq.controller.vim_mode(), VimMode::Insert);
+    assert_eq!(hq.cursor, 1);
+    hq.press_str("hi");
+    hq.press(esc());
+    assert_eq!(hq.text, "\"hi\" \"\"");
+    hq.press_str("2w.");
+    assert_eq!(hq.text, "\"hi\" \"hi\"");
+}
+
+#[test]
+fn vim_leaving_forward_visual_selection_restores_visual_head() {
+    let mut h = VimHarness::new("abcdef", 0);
+    h.press_str("v2l");
+    assert_eq!(h.cursor, 0);
+    assert_eq!(h.selection_len, 3);
+    h.press(esc());
+    assert_eq!(h.controller.vim_mode(), VimMode::Normal);
+    assert_eq!(h.cursor, 2);
+    assert_eq!(h.selection_len, 0);
+
+    let mut hv = VimHarness::new("abcdef", 0);
+    hv.press_str("v2lv");
+    assert_eq!(hv.controller.vim_mode(), VimMode::Normal);
+    assert_eq!(hv.cursor, 2);
+    assert_eq!(hv.selection_len, 0);
+
+    let mut hvl = VimHarness::new("abc\ndef\nghi", 1);
+    hvl.press_str("Vj");
+    assert_eq!(hvl.cursor, 0);
+    assert_eq!(hvl.selection_len, 8);
+    hvl.press(esc());
+    assert_eq!(hvl.controller.vim_mode(), VimMode::Normal);
+    assert_eq!(hvl.cursor, 5);
+    assert_eq!(hvl.selection_len, 0);
+}
