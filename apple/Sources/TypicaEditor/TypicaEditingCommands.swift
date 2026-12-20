@@ -121,6 +121,24 @@ private struct InsertRecordingSession {
 
 @MainActor
 public final class TypicaCommandExecutor {
+    private static let directLineOperators: [String: (op: FfiVimOperator, target: FfiCommandTarget)] = [
+        "vim.delete_line": (.delete, .line),
+        "vim.delete_to_line_end": (.delete, .motion(motion: .lineEnd)),
+        "vim.change_line": (.change, .line),
+        "vim.change_to_line_end": (.change, .motion(motion: .lineEnd)),
+        "vim.yank_line": (.yank, .line),
+        "vim.indent_line": (.indent, .line),
+        "vim.outdent_line": (.outdent, .line),
+    ]
+
+    private static let directMotionOperators: [String: FfiVimOperator] = [
+        "vim.delete_motion": .delete,
+        "vim.change_motion": .change,
+        "vim.yank_motion": .yank,
+        "vim.indent_motion": .indent,
+        "vim.outdent_motion": .outdent,
+    ]
+
     private var registerEntries: [String: RegisterValue] = [:]
     private var killRing: [String] = []
     private var markRing: [Int] = []
@@ -245,17 +263,17 @@ public final class TypicaCommandExecutor {
             pendingInsertSession = nil
         }
 
-        if let op = invocation.`operator` {
-            let applied = executeOperator(op, invocation: invocation, count: count, on: target, previousVimMode: previousVimMode)
+        if let (op, resolvedInvocation) = resolveOperatorInvocation(invocation, previousVimMode: previousVimMode) {
+            let applied = executeOperator(op, invocation: resolvedInvocation, count: count, on: target, previousVimMode: previousVimMode)
             if applied && op != .yank && !isReplayingRepeat {
                 lastRepeatableEdit = RepeatableEdit(
-                    invocation: invocation,
+                    invocation: resolvedInvocation,
                     deletedBeforeInsert: 0,
                     deletedAfterInsert: 0,
                     insertedText: op == .change ? "" : nil
                 )
                 if op == .change {
-                    beginInsertRecording(entryInvocation: invocation, isMutatingEntry: true, keymapMode: keymapMode, target: target)
+                    beginInsertRecording(entryInvocation: resolvedInvocation, isMutatingEntry: true, keymapMode: keymapMode, target: target)
                 }
             }
             clearVisualSelection()
@@ -607,7 +625,7 @@ public final class TypicaCommandExecutor {
             target.recenterCursor()
 
         default:
-            if let motion = resolveMotion(from: invocation) {
+            if let motion = resolveMotion(from: invocation, parsedArgs: parsedArgs) {
                 let ns = target.bufferText as NSString
                 let baseLoc = (vimMode == .visual || vimMode == .visualLine)
                     ? (visualHead ?? target.selectedUTF16Range.location)
@@ -1196,7 +1214,36 @@ public final class TypicaCommandExecutor {
         }
     }
 
-    private func resolveMotion(from invocation: FfiCommandInvocation) -> FfiVimMotion? {
+    private func resolveOperatorInvocation(
+        _ invocation: FfiCommandInvocation,
+        previousVimMode: EditorVimMode
+    ) -> (op: FfiVimOperator, invocation: FfiCommandInvocation)? {
+        if let op = invocation.`operator` {
+            return (op, invocation)
+        }
+        if let entry = Self.directLineOperators[invocation.commandId] {
+            var resolved = invocation
+            resolved.`operator` = entry.op
+            if resolved.target == nil {
+                resolved.target = entry.target
+            }
+            return (entry.op, resolved)
+        }
+        if let op = Self.directMotionOperators[invocation.commandId] {
+            var resolved = invocation
+            resolved.`operator` = op
+            if resolved.target == nil && previousVimMode == .visualLine {
+                resolved.target = .line
+            }
+            return (op, resolved)
+        }
+        return nil
+    }
+
+    private func resolveMotion(
+        from invocation: FfiCommandInvocation,
+        parsedArgs: [String: Any]? = nil
+    ) -> FfiVimMotion? {
         if case .motion(let m) = invocation.target {
             return m
         }
@@ -1230,6 +1277,14 @@ public final class TypicaCommandExecutor {
         case "vim.move_doc_start", "editor.move_doc_start", "emacs.move_doc_start":
             return .docStart
         case "vim.move_doc_end", "editor.move_doc_end", "emacs.move_doc_end":
+            return .docEnd
+        case "vim.move_line_number":
+            if let lineNum = parsedArgs?["line"] as? Int {
+                return .lineNumber(line: UInt32(max(1, lineNum)))
+            }
+            if invocation.count > 1 {
+                return .lineNumber(line: invocation.count)
+            }
             return .docEnd
         case "vim.move_paragraph_forward":
             return .paragraphForward

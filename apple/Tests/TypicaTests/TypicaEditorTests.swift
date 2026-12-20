@@ -1893,4 +1893,336 @@ final class TypicaEditorTests: XCTestCase {
             ]
         )
     }
+
+    func testVimDirectMoveLineNumberOverridesAndFallbacks() throws {
+        let executor = TypicaCommandExecutor()
+        let target = TestableTextBuffer(text: "  first\n    second\nthird\n  fourth")
+
+        executor.execute(
+            FfiCommandInvocation(
+                commandId: "vim.move_line_number",
+                count: 1,
+                register: nil,
+                operator: nil,
+                target: nil,
+                charArg: nil,
+                textArg: nil,
+                argsJson: "{\"line\":2}"
+            ),
+            on: target
+        )
+        XCTAssertEqual(target.selectedUTF16Range, NSRange(location: 12, length: 0))
+
+        executor.execute(
+            FfiCommandInvocation(
+                commandId: "vim.move_line_number",
+                count: 1,
+                register: nil,
+                operator: nil,
+                target: nil,
+                charArg: nil,
+                textArg: nil,
+                argsJson: "{\"line\":1}"
+            ),
+            on: target
+        )
+        XCTAssertEqual(target.selectedUTF16Range, NSRange(location: 2, length: 0))
+
+        executor.execute(
+            FfiCommandInvocation(
+                commandId: "vim.move_line_number",
+                count: 3,
+                register: nil,
+                operator: nil,
+                target: nil,
+                charArg: nil,
+                textArg: nil,
+                argsJson: nil
+            ),
+            on: target
+        )
+        XCTAssertEqual(target.selectedUTF16Range, NSRange(location: 19, length: 0))
+
+        executor.execute(
+            FfiCommandInvocation(
+                commandId: "vim.move_line_number",
+                count: 1,
+                register: nil,
+                operator: nil,
+                target: nil,
+                charArg: nil,
+                textArg: nil,
+                argsJson: nil
+            ),
+            on: target
+        )
+        XCTAssertEqual(target.selectedUTF16Range, NSRange(location: 27, length: 0))
+
+        let overrides = "{\"version\":1,\"presets\":{\"vim\":{\"normal\":[{\"keys\":\"Ctrl+g\",\"command\":\"vim.move_line_number\",\"args\":{\"line\":2}},{\"keys\":\"Ctrl+e\",\"command\":\"vim.move_line_number\"}]}}}"
+        let coordinator = TypicaKeymapCoordinator(mode: .vim, overridesJson: overrides)
+        target.selectedUTF16Range = NSRange(location: 0, length: 0)
+
+        _ = try executor.handleKey(
+            HardwareKeyInput(key: "g", ctrl: true),
+            hasMarkedText: false,
+            coordinator: coordinator,
+            target: target
+        )
+        XCTAssertEqual(target.selectedUTF16Range, NSRange(location: 12, length: 0))
+
+        _ = try executor.handleKey(
+            HardwareKeyInput(key: "e", ctrl: true),
+            hasMarkedText: false,
+            coordinator: coordinator,
+            target: target
+        )
+        XCTAssertEqual(target.selectedUTF16Range, NSRange(location: 27, length: 0))
+
+        target.text = "aa\nbb\ncc"
+        target.selectedUTF16Range = NSRange(location: 0, length: 0)
+        _ = try executor.handleKey(
+            HardwareKeyInput(key: "v"),
+            hasMarkedText: false,
+            coordinator: coordinator,
+            target: target
+        )
+        executor.execute(
+            FfiCommandInvocation(
+                commandId: "vim.move_line_number",
+                count: 2,
+                register: nil,
+                operator: nil,
+                target: nil,
+                charArg: nil,
+                textArg: nil,
+                argsJson: nil
+            ),
+            on: target,
+            keymapMode: .vim,
+            previousVimMode: .visual,
+            vimMode: .visual
+        )
+        XCTAssertEqual(target.selectedUTF16Range, NSRange(location: 0, length: 4))
+    }
+
+    func testVimDirectLineAndToLineEndOperatorOverridesAndDotRepeat() throws {
+        func simpleInvocation(_ id: String, count: UInt32 = 1, register: String? = nil) -> FfiCommandInvocation {
+            FfiCommandInvocation(
+                commandId: id,
+                count: count,
+                register: register,
+                operator: nil,
+                target: nil,
+                charArg: nil,
+                textArg: nil,
+                argsJson: nil
+            )
+        }
+
+        let executor = TypicaCommandExecutor()
+        let target = TestableTextBuffer(text: "one\ntwo\nthree\nfour")
+
+        executor.execute(simpleInvocation("vim.yank_line", count: 2, register: "a"), on: target)
+        XCTAssertEqual(target.text, "one\ntwo\nthree\nfour")
+        XCTAssertEqual(executor.registers["a"], "one\ntwo\n")
+        XCTAssertEqual(executor.registers["\""], "one\ntwo\n")
+
+        executor.execute(simpleInvocation("vim.delete_line"), on: target)
+        XCTAssertEqual(target.text, "two\nthree\nfour")
+        XCTAssertEqual(executor.registers["\""], "one\n")
+
+        executor.execute(simpleInvocation("vim.repeat_last"), on: target)
+        XCTAssertEqual(target.text, "three\nfour")
+
+        executor.execute(simpleInvocation("vim.put_after", register: "a"), on: target)
+        XCTAssertEqual(target.text, "three\none\ntwo\nfour")
+
+        target.text = "alpha beta\ngamma delta"
+        target.selectedUTF16Range = NSRange(location: 6, length: 0)
+        executor.execute(simpleInvocation("vim.delete_to_line_end"), on: target)
+        XCTAssertEqual(target.text, "alpha \ngamma delta")
+        XCTAssertEqual(executor.registers["\""], "beta")
+
+        target.selectedUTF16Range = NSRange(location: 13, length: 0)
+        executor.execute(simpleInvocation("vim.repeat_last"), on: target)
+        XCTAssertEqual(target.text, "alpha \ngamma ")
+
+        let overrides = "{\"version\":1,\"presets\":{\"vim\":{\"normal\":[{\"keys\":\"Ctrl+l\",\"command\":\"vim.change_line\"},{\"keys\":\"Ctrl+k\",\"command\":\"vim.change_to_line_end\"}]}}}"
+        let coordinator = TypicaKeymapCoordinator(mode: .vim, overridesJson: overrides)
+        target.text = "first\nsecond\nthird"
+        target.selectedUTF16Range = NSRange(location: 1, length: 0)
+
+        let changeLineRes = try executor.handleKey(
+            HardwareKeyInput(key: "l", ctrl: true),
+            hasMarkedText: false,
+            coordinator: coordinator,
+            target: target
+        )
+        XCTAssertEqual(changeLineRes.vimMode, .insert)
+        XCTAssertEqual(target.text, "\nsecond\nthird")
+        target.replaceUTF16Range(target.selectedUTF16Range, with: "replaced")
+        _ = try executor.handleKey(
+            HardwareKeyInput(key: "escape"),
+            hasMarkedText: false,
+            coordinator: coordinator,
+            target: target
+        )
+        XCTAssertEqual(coordinator.vimMode, .normal)
+        XCTAssertEqual(target.text, "replaced\nsecond\nthird")
+
+        _ = try executor.handleKey(
+            HardwareKeyInput(key: "j"),
+            hasMarkedText: false,
+            coordinator: coordinator,
+            target: target
+        )
+        _ = try executor.handleKey(
+            HardwareKeyInput(key: "."),
+            hasMarkedText: false,
+            coordinator: coordinator,
+            target: target
+        )
+        XCTAssertEqual(target.text, "replaced\nreplaced\nthird")
+
+        target.text = "head tail1\nlead tail2"
+        target.selectedUTF16Range = NSRange(location: 5, length: 0)
+        let changeEndRes = try executor.handleKey(
+            HardwareKeyInput(key: "k", ctrl: true),
+            hasMarkedText: false,
+            coordinator: coordinator,
+            target: target
+        )
+        XCTAssertEqual(changeEndRes.vimMode, .insert)
+        XCTAssertEqual(target.text, "head \nlead tail2")
+        target.replaceUTF16Range(target.selectedUTF16Range, with: "NEW")
+        _ = try executor.handleKey(
+            HardwareKeyInput(key: "escape"),
+            hasMarkedText: false,
+            coordinator: coordinator,
+            target: target
+        )
+        XCTAssertEqual(target.text, "head NEW\nlead tail2")
+
+        target.selectedUTF16Range = NSRange(location: 14, length: 0)
+        _ = try executor.handleKey(
+            HardwareKeyInput(key: "."),
+            hasMarkedText: false,
+            coordinator: coordinator,
+            target: target
+        )
+        XCTAssertEqual(target.text, "head NEW\nlead NEW")
+
+        target.text = "a\nb\nc"
+        target.selectedUTF16Range = NSRange(location: 0, length: 0)
+        executor.execute(simpleInvocation("vim.indent_line", count: 2), on: target)
+        XCTAssertEqual(target.text, "  a\n  b\nc")
+
+        target.selectedUTF16Range = NSRange(location: 8, length: 0)
+        executor.execute(simpleInvocation("vim.repeat_last", count: 1), on: target)
+        XCTAssertEqual(target.text, "  a\n  b\n  c")
+
+        target.selectedUTF16Range = NSRange(location: 0, length: 0)
+        executor.execute(simpleInvocation("vim.outdent_line", count: 2), on: target)
+        XCTAssertEqual(target.text, "a\nb\n  c")
+
+        target.selectedUTF16Range = NSRange(location: 4, length: 0)
+        executor.execute(simpleInvocation("vim.repeat_last", count: 1), on: target)
+        XCTAssertEqual(target.text, "a\nb\nc")
+    }
+
+    func testVimDirectMotionOperatorsVisualSelectionFallbackAndNoTargetNoOp() throws {
+        func simpleInvocation(_ id: String, register: String? = nil) -> FfiCommandInvocation {
+            FfiCommandInvocation(
+                commandId: id,
+                count: 1,
+                register: register,
+                operator: nil,
+                target: nil,
+                charArg: nil,
+                textArg: nil,
+                argsJson: nil
+            )
+        }
+
+        let executor = TypicaCommandExecutor()
+        let target = TestableTextBuffer(text: "  hello\n  world", selectedUTF16Range: NSRange(location: 2, length: 0))
+
+        executor.execute(simpleInvocation("vim.delete_line"), on: target)
+        XCTAssertEqual(target.text, "  world")
+        XCTAssertEqual(executor.registers["\""], "  hello\n")
+
+        target.text = "  hello\n  world"
+        target.selectedUTF16Range = NSRange(location: 2, length: 0)
+        for cmd in [
+            "vim.delete_motion",
+            "vim.change_motion",
+            "vim.yank_motion",
+            "vim.indent_motion",
+            "vim.outdent_motion",
+        ] {
+            executor.execute(simpleInvocation(cmd), on: target, previousVimMode: .normal, vimMode: .normal)
+            XCTAssertEqual(target.text, "  hello\n  world")
+            XCTAssertEqual(target.selectedUTF16Range, NSRange(location: 2, length: 0))
+            XCTAssertEqual(executor.registers["\""], "  hello\n")
+        }
+
+        target.selectedUTF16Range = NSRange(location: 2, length: 5)
+        executor.execute(simpleInvocation("vim.delete_motion"), on: target, previousVimMode: .normal, vimMode: .normal)
+        XCTAssertEqual(target.text, "  hello\n  world")
+
+        target.selectedUTF16Range = NSRange(location: 2, length: 0)
+        executor.execute(simpleInvocation("vim.delete_motion"), on: target, previousVimMode: .visual, vimMode: .normal)
+        XCTAssertEqual(target.text, "  hello\n  world")
+
+        target.selectedUTF16Range = NSRange(location: 2, length: 5)
+        executor.execute(simpleInvocation("vim.yank_motion"), on: target, previousVimMode: .visual, vimMode: .normal)
+        XCTAssertEqual(target.text, "  hello\n  world")
+        XCTAssertEqual(executor.registers["\""], "hello")
+
+        target.selectedUTF16Range = NSRange(location: 2, length: 5)
+        executor.execute(simpleInvocation("vim.delete_motion"), on: target, previousVimMode: .visual, vimMode: .normal)
+        XCTAssertEqual(target.text, "  \n  world")
+        XCTAssertEqual(executor.registers["\""], "hello")
+
+        target.text = "alpha beta"
+        target.selectedUTF16Range = NSRange(location: 6, length: 4)
+        executor.execute(simpleInvocation("vim.change_motion"), on: target, keymapMode: .vim, previousVimMode: .visual, vimMode: .insert)
+        XCTAssertEqual(target.text, "alpha ")
+        target.replaceUTF16Range(target.selectedUTF16Range, with: "gamma")
+        executor.execute(simpleInvocation("vim.enter_normal"), on: target, keymapMode: .vim, previousVimMode: .insert, vimMode: .normal)
+        XCTAssertEqual(target.text, "alpha gamma")
+
+        target.text = "one\ntwo\nthree"
+        target.selectedUTF16Range = NSRange(location: 0, length: 6)
+        executor.execute(simpleInvocation("vim.indent_motion"), on: target, previousVimMode: .visual, vimMode: .normal)
+        XCTAssertEqual(target.text, "  one\n  two\nthree")
+
+        target.selectedUTF16Range = NSRange(location: 0, length: 10)
+        executor.execute(simpleInvocation("vim.outdent_motion"), on: target, previousVimMode: .visual, vimMode: .normal)
+        XCTAssertEqual(target.text, "one\ntwo\nthree")
+
+        target.selectedUTF16Range = NSRange(location: 0, length: 8)
+        executor.execute(simpleInvocation("vim.yank_motion", register: "b"), on: target, previousVimMode: .visualLine, vimMode: .normal)
+        XCTAssertEqual(executor.registers["b"], "one\ntwo\n")
+
+        target.selectedUTF16Range = NSRange(location: 0, length: 4)
+        executor.execute(simpleInvocation("vim.delete_motion"), on: target, previousVimMode: .visualLine, vimMode: .normal)
+        XCTAssertEqual(target.text, "two\nthree")
+
+        target.selectedUTF16Range = NSRange(location: 0, length: 0)
+        executor.execute(simpleInvocation("vim.delete_motion"), on: target, previousVimMode: .visualLine, vimMode: .normal)
+        XCTAssertEqual(target.text, "three")
+
+        target.selectedUTF16Range = NSRange(location: 0, length: 0)
+        executor.execute(simpleInvocation("vim.indent_motion"), on: target, previousVimMode: .visualLine, vimMode: .normal)
+        XCTAssertEqual(target.text, "  three")
+
+        target.selectedUTF16Range = NSRange(location: 0, length: 0)
+        executor.execute(simpleInvocation("vim.outdent_motion"), on: target, previousVimMode: .visualLine, vimMode: .normal)
+        XCTAssertEqual(target.text, "three")
+
+        target.selectedUTF16Range = NSRange(location: 0, length: 5)
+        executor.execute(simpleInvocation("vim.change_motion"), on: target, keymapMode: .vim, previousVimMode: .visualLine, vimMode: .insert)
+        XCTAssertEqual(target.text, "")
+    }
 }
