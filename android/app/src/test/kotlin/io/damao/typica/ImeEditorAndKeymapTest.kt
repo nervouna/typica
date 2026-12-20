@@ -911,4 +911,97 @@ class ImeEditorAndKeymapTest {
             bridge.close()
         }
     }
+
+    @Test
+    fun vimSearchCommandsAndCountRepeatsAndEmacsFindFileForwardViaKeymapDispatcher() {
+        val bridge = AndroidKeymapBridge(FfiKeymapMode.VIM)
+        val forwarded = mutableListOf<String>()
+        val initialBuffer = TextBufferState(text = "alpha beta alpha gamma alpha", cursor = 4)
+        try {
+            val slashRes = bridge.processKey(HardwareKeyInput("/"), hasActiveComposition = false)
+            assertTrue(slashRes.consumed)
+            assertEquals(listOf("vim.search_forward"), slashRes.commands)
+            assertEquals(
+                initialBuffer,
+                KeymapInvocationDispatcher.dispatch(initialBuffer, slashRes) { forwarded.add(it) },
+            )
+
+            val questionRes = bridge.processKey(HardwareKeyInput("?"), hasActiveComposition = false)
+            assertTrue(questionRes.consumed)
+            assertEquals(listOf("vim.search_backward"), questionRes.commands)
+            assertEquals(
+                initialBuffer,
+                KeymapInvocationDispatcher.dispatch(initialBuffer, questionRes) { forwarded.add(it) },
+            )
+
+            val nextRes = bridge.processKey(HardwareKeyInput("n"), hasActiveComposition = false)
+            assertTrue(nextRes.consumed)
+            assertEquals(listOf("vim.search_next"), nextRes.commands)
+            assertEquals(
+                initialBuffer,
+                KeymapInvocationDispatcher.dispatch(initialBuffer, nextRes) { forwarded.add(it) },
+            )
+
+            val prevRes = bridge.processKey(HardwareKeyInput("N", shift = true), hasActiveComposition = false)
+            assertTrue(prevRes.consumed)
+            assertEquals(listOf("vim.search_prev"), prevRes.commands)
+            assertEquals(
+                initialBuffer,
+                KeymapInvocationDispatcher.dispatch(initialBuffer, prevRes) { forwarded.add(it) },
+            )
+
+            val count2 = bridge.processKey(HardwareKeyInput("2"), hasActiveComposition = false)
+            assertTrue(count2.consumed)
+            val twoNextRes = bridge.processKey(HardwareKeyInput("n"), hasActiveComposition = false)
+            assertTrue(twoNextRes.consumed)
+            assertEquals(2u, twoNextRes.invocations.single().count)
+            KeymapInvocationDispatcher.dispatch(initialBuffer, twoNextRes) { forwarded.add(it) }
+
+            val count3 = bridge.processKey(HardwareKeyInput("3"), hasActiveComposition = false)
+            assertTrue(count3.consumed)
+            val threePrevRes = bridge.processKey(HardwareKeyInput("N", shift = true), hasActiveComposition = false)
+            assertTrue(threePrevRes.consumed)
+            assertEquals(3u, threePrevRes.invocations.single().count)
+            KeymapInvocationDispatcher.dispatch(initialBuffer, threePrevRes) { forwarded.add(it) }
+
+            bridge.setMode(FfiKeymapMode.EMACS)
+            val ctrlX = bridge.processKey(HardwareKeyInput("x", ctrl = true), hasActiveComposition = false)
+            assertTrue(ctrlX.consumed)
+            val findFileRes = bridge.processKey(HardwareKeyInput("f", ctrl = true), hasActiveComposition = false)
+            assertTrue(findFileRes.consumed)
+            assertEquals(listOf("emacs.find_file"), findFileRes.commands)
+            assertEquals(
+                initialBuffer,
+                KeymapInvocationDispatcher.dispatch(initialBuffer, findFileRes) { forwarded.add(it) },
+            )
+
+            val universalArg = bridge.processKey(HardwareKeyInput("u", ctrl = true), hasActiveComposition = false)
+            assertTrue(universalArg.consumed)
+            val ctrlXAfterU = bridge.processKey(HardwareKeyInput("x", ctrl = true), hasActiveComposition = false)
+            assertTrue(ctrlXAfterU.consumed)
+            val countedFindFileRes = bridge.processKey(HardwareKeyInput("f", ctrl = true), hasActiveComposition = false)
+            assertTrue(countedFindFileRes.consumed)
+            assertEquals(4u, countedFindFileRes.invocations.single().count)
+            KeymapInvocationDispatcher.dispatch(initialBuffer, countedFindFileRes) { forwarded.add(it) }
+
+            assertEquals(
+                listOf(
+                    "vim.search_forward",
+                    "vim.search_backward",
+                    "vim.search_next",
+                    "vim.search_prev",
+                    "vim.search_next",
+                    "vim.search_next",
+                    "vim.search_prev",
+                    "vim.search_prev",
+                    "vim.search_prev",
+                    "emacs.find_file",
+                    "emacs.find_file",
+                ),
+                forwarded,
+            )
+        } finally {
+            bridge.close()
+        }
+    }
 }

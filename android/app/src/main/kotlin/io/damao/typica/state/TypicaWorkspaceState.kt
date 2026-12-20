@@ -135,6 +135,16 @@ data class EditorFindMatch(
     val end: Int,
 )
 
+enum class EditorFindDirection {
+    FORWARD,
+    BACKWARD;
+
+    fun opposite(): EditorFindDirection = when (this) {
+        FORWARD -> BACKWARD
+        BACKWARD -> FORWARD
+    }
+}
+
 private data class ExportWriteKey(
     val itemId: String,
     val format: ExportFormat,
@@ -246,6 +256,8 @@ data class WorkspaceUiState(
     val editorFindMatchCount: Int = 0,
     val editorFindRevealToken: Long = 0L,
     val editorFindFocusNonce: Long = 0L,
+    val editorFindPromptDirection: EditorFindDirection = EditorFindDirection.FORWARD,
+    val vimSearchDirection: EditorFindDirection = EditorFindDirection.FORWARD,
     val isCommandPaletteVisible: Boolean = false,
     val isThemeStudioVisible: Boolean = false,
     val isAuthVisible: Boolean = false,
@@ -584,6 +596,8 @@ class TypicaWorkspaceState(
                         isInspectorVisible = false,
                         isEditorFindVisible = false,
                         isEditorReplaceVisible = false,
+                        editorFindPromptDirection = EditorFindDirection.FORWARD,
+                        vimSearchDirection = EditorFindDirection.FORWARD,
                         editorFindMatchRanges = emptyList(),
                         editorFindActiveMatchIndex = null,
                         editorFindMatchCount = 0,
@@ -1118,6 +1132,11 @@ class TypicaWorkspaceState(
                     pendingExportRequest = if (shouldClearPendingExport) null else current.pendingExportRequest,
                     isEditorFindVisible = if (detail == null || switchingItem) false else current.isEditorFindVisible,
                     isEditorReplaceVisible = if (detail == null || switchingItem) false else current.isEditorReplaceVisible,
+                    editorFindPromptDirection = if (detail == null || switchingItem) {
+                        EditorFindDirection.FORWARD
+                    } else {
+                        current.editorFindPromptDirection
+                    },
                     editorFindMatchRanges = if (detail == null || switchingItem) emptyList() else current.editorFindMatchRanges,
                     editorFindActiveMatchIndex = if (detail == null || switchingItem) null else current.editorFindActiveMatchIndex,
                     editorFindMatchCount = if (detail == null || switchingItem) 0 else current.editorFindMatchCount,
@@ -4363,7 +4382,10 @@ class TypicaWorkspaceState(
         }
     }
 
-    fun openEditorFind(includeReplace: Boolean = false) {
+    fun openEditorFind(
+        includeReplace: Boolean = false,
+        promptDirection: EditorFindDirection = EditorFindDirection.FORWARD,
+    ) {
         synchronized(editorDraftLock) {
             val current = _uiState.value
             if (isClosed.get() || current.isAppLocked) {
@@ -4386,6 +4408,7 @@ class TypicaWorkspaceState(
                     isGraphVisible = if (isCompact) false else state.isGraphVisible,
                     isEditorFindVisible = true,
                     isEditorReplaceVisible = (includeReplace || state.isEditorReplaceVisible) && canReplace,
+                    editorFindPromptDirection = promptDirection,
                     editorFindRevealToken = state.editorFindRevealToken + 1L,
                     editorFindFocusNonce = state.editorFindFocusNonce + 1L,
                 )
@@ -4403,11 +4426,19 @@ class TypicaWorkspaceState(
                 it.copy(
                     isEditorFindVisible = false,
                     isEditorReplaceVisible = false,
+                    editorFindPromptDirection = EditorFindDirection.FORWARD,
                     editorFindMatchRanges = emptyList(),
                     editorFindActiveMatchIndex = null,
                     editorFindMatchCount = 0,
                 )
             }
+        }
+    }
+
+    fun submitEditorFind(): Boolean {
+        return when (_uiState.value.editorFindPromptDirection) {
+            EditorFindDirection.FORWARD -> findNextEditorMatch()
+            EditorFindDirection.BACKWARD -> findPreviousEditorMatch()
         }
     }
 
@@ -4844,6 +4875,7 @@ class TypicaWorkspaceState(
             matches = matches,
             selectionStart = state.editorDraft.selectionStart,
             selectionEnd = state.editorDraft.selectionEnd,
+            direction = state.editorFindPromptDirection,
         )
         val chosen = matches[chosenIndex]
         val nextDraft = if (syncSelection) {
@@ -4888,13 +4920,22 @@ class TypicaWorkspaceState(
         matches: List<EditorFindMatch>,
         selectionStart: Int,
         selectionEnd: Int,
+        direction: EditorFindDirection = EditorFindDirection.FORWARD,
     ): Int {
         val exact = matches.indexOfFirst { it.start == selectionStart && it.end == selectionEnd }
         if (exact >= 0) {
             return exact
         }
-        val atOrAfter = matches.indexOfFirst { it.start >= selectionStart }
-        return if (atOrAfter >= 0) atOrAfter else 0
+        return when (direction) {
+            EditorFindDirection.FORWARD -> {
+                val atOrAfter = matches.indexOfFirst { it.start >= selectionStart }
+                if (atOrAfter >= 0) atOrAfter else 0
+            }
+            EditorFindDirection.BACKWARD -> {
+                val atOrBefore = matches.indexOfLast { it.start <= selectionStart }
+                if (atOrBefore >= 0) atOrBefore else matches.lastIndex
+            }
+        }
     }
 
     fun openCommandPalette() {
@@ -6108,7 +6149,7 @@ class TypicaWorkspaceState(
             "emacs.split_window_right" -> splitWindow(SplitPaneOrientation.RIGHT)
             "emacs.delete_other_windows" -> deleteOtherWindows()
             "emacs.other_window" -> otherWindow()
-            "nav.quick_open", "nav.search" -> focusWorkspaceSearch()
+            "nav.quick_open", "nav.search", "emacs.find_file" -> focusWorkspaceSearch()
             "editor.toggle_bold",
             "editor.toggle_italic",
             "editor.toggle_code",
@@ -6149,6 +6190,10 @@ class TypicaWorkspaceState(
             }
             "emacs.isearch_forward" -> handleEmacsIsearch(forward = true)
             "emacs.isearch_backward" -> handleEmacsIsearch(forward = false)
+            "vim.search_forward" -> handleVimSearch(forward = true)
+            "vim.search_backward" -> handleVimSearch(forward = false)
+            "vim.search_next" -> handleVimSearchRepeat(reverse = false)
+            "vim.search_prev" -> handleVimSearchRepeat(reverse = true)
             "editor.replace" -> {
                 val current = _uiState.value
                 val detail = current.selectedItemDetail
@@ -6168,6 +6213,7 @@ class TypicaWorkspaceState(
                             val isCompact = it.layoutMode == AdaptiveLayoutMode.COMPACT
                             it.copy(
                                 isEditorReplaceVisible = true,
+                                editorFindPromptDirection = EditorFindDirection.FORWARD,
                                 compactRoute = if (isCompact) CompactRoute.EDITOR else it.compactRoute,
                                 isGraphVisible = if (isCompact) false else it.isGraphVisible,
                             )
@@ -6207,13 +6253,50 @@ class TypicaWorkspaceState(
             return
         }
         if (!current.isEditorFindVisible || current.editorFindQuery.isEmpty()) {
-            openEditorFind(includeReplace = false)
+            openEditorFind(includeReplace = false, promptDirection = EditorFindDirection.FORWARD)
             return
+        }
+        if (current.editorFindPromptDirection != EditorFindDirection.FORWARD) {
+            _uiState.update { it.copy(editorFindPromptDirection = EditorFindDirection.FORWARD) }
         }
         if (forward) {
             findNextEditorMatch()
         } else {
             findPreviousEditorMatch()
+        }
+    }
+
+    private fun handleVimSearch(forward: Boolean) {
+        val direction = if (forward) EditorFindDirection.FORWARD else EditorFindDirection.BACKWARD
+        _uiState.update { it.copy(vimSearchDirection = direction) }
+        val current = _uiState.value
+        val detail = current.selectedItemDetail
+        if (detail != null && !current.editorDraft.isLocked && supportsEditorFind(detail.item.kind)) {
+            openEditorFind(includeReplace = false, promptDirection = direction)
+        } else {
+            closeEditorFind()
+            focusWorkspaceSearch()
+        }
+    }
+
+    private fun handleVimSearchRepeat(reverse: Boolean) {
+        val current = _uiState.value
+        val detail = current.selectedItemDetail
+        if (detail == null || current.editorDraft.isLocked || !supportsEditorFind(detail.item.kind)) {
+            return
+        }
+        val effectiveDirection = if (reverse) {
+            current.vimSearchDirection.opposite()
+        } else {
+            current.vimSearchDirection
+        }
+        if (current.editorFindQuery.isEmpty()) {
+            openEditorFind(includeReplace = false, promptDirection = effectiveDirection)
+            return
+        }
+        when (effectiveDirection) {
+            EditorFindDirection.FORWARD -> findNextEditorMatch()
+            EditorFindDirection.BACKWARD -> findPreviousEditorMatch()
         }
     }
 
@@ -6850,6 +6933,8 @@ class TypicaWorkspaceState(
                     isInspectorVisible = false,
                     isEditorFindVisible = false,
                     isEditorReplaceVisible = false,
+                    editorFindPromptDirection = EditorFindDirection.FORWARD,
+                    vimSearchDirection = EditorFindDirection.FORWARD,
                     editorFindMatchRanges = emptyList(),
                     editorFindActiveMatchIndex = null,
                     editorFindMatchCount = 0,

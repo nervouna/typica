@@ -23,6 +23,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -94,6 +96,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -1451,6 +1454,7 @@ fun EditorPane(
     onToggleEditorFindCaseSensitive: (Boolean) -> Unit = {},
     onFindNextMatch: () -> Unit = {},
     onFindPreviousMatch: () -> Unit = {},
+    onSubmitEditorFind: () -> Unit = {},
     onToggleEditorReplaceVisible: () -> Unit = {},
     onReplaceCurrentMatch: () -> Unit = {},
     onReplaceAllMatches: () -> Unit = {},
@@ -1757,6 +1761,7 @@ fun EditorPane(
                 onToggleCaseSensitive = { onToggleEditorFindCaseSensitive(!state.isEditorFindCaseSensitive) },
                 onFindPrevious = onFindPreviousMatch,
                 onFindNext = onFindNextMatch,
+                onSubmitFind = onSubmitEditorFind,
                 onToggleReplaceVisible = onToggleEditorReplaceVisible,
                 onReplaceCurrent = onReplaceCurrentMatch,
                 onReplaceAll = onReplaceAllMatches,
@@ -1923,6 +1928,52 @@ internal fun handleEditorFindBarEmacsIsearchKeyEvent(
     onExecuteCommand = onExecuteCommand,
 )
 
+internal fun handleEditorFindInputSubmitKey(
+    key: Key,
+    isKeyDown: Boolean,
+    isCtrlPressed: Boolean,
+    isAltPressed: Boolean,
+    isShiftPressed: Boolean,
+    isMetaPressed: Boolean,
+    state: WorkspaceUiState,
+    hasLocalModalOpen: Boolean = false,
+    onSubmitFind: () -> Unit,
+): Boolean {
+    if (!isKeyDown ||
+        hasLocalModalOpen ||
+        state.isAppLocked ||
+        !state.isEditorFindVisible ||
+        hasPresentedWorkspaceModal(state)
+    ) {
+        return false
+    }
+    if (isCtrlPressed || isAltPressed || isShiftPressed || isMetaPressed) {
+        return false
+    }
+    if (key != Key.Enter && key != Key.NumPadEnter) {
+        return false
+    }
+    onSubmitFind()
+    return true
+}
+
+internal fun handleEditorFindInputSubmitKeyEvent(
+    keyEvent: KeyEvent,
+    state: WorkspaceUiState,
+    hasLocalModalOpen: Boolean = false,
+    onSubmitFind: () -> Unit,
+): Boolean = handleEditorFindInputSubmitKey(
+    key = keyEvent.key,
+    isKeyDown = keyEvent.type == KeyEventType.KeyDown,
+    isCtrlPressed = keyEvent.isCtrlPressed,
+    isAltPressed = keyEvent.isAltPressed,
+    isShiftPressed = keyEvent.isShiftPressed,
+    isMetaPressed = keyEvent.isMetaPressed,
+    state = state,
+    hasLocalModalOpen = hasLocalModalOpen,
+    onSubmitFind = onSubmitFind,
+)
+
 @Composable
 private fun EditorFindReplaceBar(
     state: WorkspaceUiState,
@@ -1933,6 +1984,7 @@ private fun EditorFindReplaceBar(
     onToggleCaseSensitive: () -> Unit,
     onFindPrevious: () -> Unit,
     onFindNext: () -> Unit,
+    onSubmitFind: () -> Unit = {},
     onToggleReplaceVisible: () -> Unit,
     onReplaceCurrent: () -> Unit,
     onReplaceAll: () -> Unit,
@@ -1980,9 +2032,21 @@ private fun EditorFindReplaceBar(
                     onValueChange = onQueryChange,
                     label = { Text("Find") },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(
+                        onSearch = { onSubmitFind() },
+                    ),
                     modifier = Modifier
                         .weight(1f)
-                        .focusRequester(findFocusRequester),
+                        .focusRequester(findFocusRequester)
+                        .onPreviewKeyEvent { keyEvent ->
+                            handleEditorFindInputSubmitKeyEvent(
+                                keyEvent = keyEvent,
+                                state = state,
+                                hasLocalModalOpen = hasModalOpen,
+                                onSubmitFind = onSubmitFind,
+                            )
+                        },
                 )
                 if (matchSummary.isNotEmpty()) {
                     Text(
