@@ -1,3 +1,4 @@
+using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -11,6 +12,14 @@ public enum WorkspaceBreakpoint
     Narrow,
     Medium,
     Wide
+}
+
+public enum WorkspacePaneFocus
+{
+    Sidebar,
+    List,
+    Editor,
+    Inspector
 }
 
 public enum EditorPresentationMode
@@ -562,6 +571,11 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
     private bool _isOrganizationDialogOpen;
     private bool _isKeymapStudioDialogOpen;
     private string? _selectedFolderId;
+    private string? _selectedItemId;
+    private WorkspacePaneFocus? _focusedPane;
+    private int _focusRequestToken;
+    private bool _isEditorFocused;
+    private bool _isSearchFocused;
     private EditorPresentationMode _editorPresentationMode = EditorPresentationMode.LivePreview;
     private EditorPresentationMode _lastNonSplitEditorMode = EditorPresentationMode.LivePreview;
     private int _editorSelectionStart;
@@ -569,7 +583,16 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
     private WorkspaceStore? _attachedStore;
     private Func<bool>? _isAppLocked;
     private string? _lastSelectedItemId;
+    private string? _lockedRedactedItemId;
     private bool _suppressStoreFindRefresh;
+    private bool _isApplyingHistoryOrTabTransition;
+    private readonly List<string> _openTabItemIds = new();
+    private IReadOnlyList<string> _openTabItemIdsSnapshot = Array.Empty<string>();
+    private readonly List<string> _navigationBackStack = new();
+    private IReadOnlyList<string> _navigationBackStackSnapshot = Array.Empty<string>();
+    private readonly List<string> _navigationForwardStack = new();
+    private IReadOnlyList<string> _navigationForwardStackSnapshot = Array.Empty<string>();
+    private readonly Dictionary<string, string> _tabTitlesByItemId = new(StringComparer.Ordinal);
 
     public WorkspaceLayoutState(double initialWidth = 1280.0)
     {
@@ -658,6 +681,48 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
         private set => SetField(ref _selectedFolderId, value);
     }
 
+    public string? SelectedItemId
+    {
+        get => _selectedItemId;
+        private set => SetField(ref _selectedItemId, value);
+    }
+
+    public WorkspacePaneFocus? FocusedPane
+    {
+        get => _focusedPane;
+        private set => SetField(ref _focusedPane, value);
+    }
+
+    public int FocusRequestToken
+    {
+        get => _focusRequestToken;
+        private set => SetField(ref _focusRequestToken, value);
+    }
+
+    public bool IsEditorFocused
+    {
+        get => _isEditorFocused;
+        private set => SetField(ref _isEditorFocused, value);
+    }
+
+    public bool IsSearchFocused
+    {
+        get => _isSearchFocused;
+        private set => SetField(ref _isSearchFocused, value);
+    }
+
+    public IReadOnlyList<string> OpenTabItemIds => _openTabItemIdsSnapshot;
+
+    public IReadOnlyList<string> NavigationBackStack => _navigationBackStackSnapshot;
+
+    public IReadOnlyList<string> NavigationForwardStack => _navigationForwardStackSnapshot;
+
+    public bool CanNavigateBack => _navigationBackStack.Count > 0;
+
+    public bool CanNavigateForward => _navigationForwardStack.Count > 0;
+
+    public IReadOnlyDictionary<string, string> TabTitlesByItemId => _tabTitlesByItemId;
+
     public EditorPresentationMode EditorPresentationMode
     {
         get => _editorPresentationMode;
@@ -742,13 +807,18 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
         if (_attachedStore is not null && !ReferenceEquals(_attachedStore, store))
         {
             _attachedStore.PropertyChanged -= OnAttachedStorePropertyChanged;
+            _attachedStore.FilterUpdated -= OnAttachedStoreFilterUpdated;
+            _attachedStore.Items.CollectionChanged -= OnAttachedStoreItemsCollectionChanged;
         }
         if (!ReferenceEquals(_attachedStore, store))
         {
             _attachedStore = store;
             _attachedStore.PropertyChanged += OnAttachedStorePropertyChanged;
+            _attachedStore.FilterUpdated += OnAttachedStoreFilterUpdated;
+            _attachedStore.Items.CollectionChanged += OnAttachedStoreItemsCollectionChanged;
         }
         _isAppLocked = isAppLocked;
+        ReconcileNavigationWithStore();
         ReconcileFindReplaceWithStore();
     }
 
@@ -793,11 +863,369 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
     public void ToggleSidebar()
     {
         IsSidebarVisible = !IsSidebarVisible;
+        if (!IsSidebarVisible
+            && (FocusedPane == WorkspacePaneFocus.Sidebar
+                || (Breakpoint == WorkspaceBreakpoint.Narrow && FocusedPane == WorkspacePaneFocus.List)))
+        {
+            FocusedPane = _selectedItemId is not null ? WorkspacePaneFocus.Editor : null;
+        }
     }
 
     public void ToggleInspector()
     {
         IsInspectorVisible = !IsInspectorVisible;
+        if (!IsInspectorVisible && FocusedPane == WorkspacePaneFocus.Inspector)
+        {
+            FocusedPane = _selectedItemId is not null ? WorkspacePaneFocus.Editor : null;
+        }
+    }
+
+    public bool FocusPane(WorkspacePaneFocus pane)
+    {
+        if (IsLayoutAppLocked() || _attachedStore?.IsVaultLockedScreenActive == true)
+        {
+            ClearTransientFocus();
+            return false;
+        }
+
+        switch (pane)
+        {
+            case WorkspacePaneFocus.Sidebar:
+                IsEditorFocused = false;
+                IsSearchFocused = false;
+                IsSidebarVisible = true;
+                if (Breakpoint == WorkspaceBreakpoint.Narrow)
+                {
+                    IsInspectorVisible = false;
+                }
+                break;
+
+            case WorkspacePaneFocus.List:
+                IsEditorFocused = false;
+                IsSearchFocused = false;
+                if (Breakpoint == WorkspaceBreakpoint.Narrow)
+                {
+                    IsSidebarVisible = false;
+                    IsInspectorVisible = false;
+                }
+                break;
+
+            case WorkspacePaneFocus.Editor:
+                IsSearchFocused = false;
+                IsEditorFocused = CanFocusEditor();
+                if (Breakpoint == WorkspaceBreakpoint.Narrow)
+                {
+                    IsSidebarVisible = false;
+                    IsInspectorVisible = false;
+                }
+                break;
+
+            case WorkspacePaneFocus.Inspector:
+                IsEditorFocused = false;
+                IsSearchFocused = false;
+                IsInspectorVisible = true;
+                if (Breakpoint == WorkspaceBreakpoint.Narrow)
+                {
+                    IsSidebarVisible = false;
+                }
+                break;
+        }
+
+        FocusedPane = pane;
+        FocusRequestToken = unchecked(_focusRequestToken + 1);
+        return true;
+    }
+
+    public void NotifySearchFocused()
+    {
+        if (IsLayoutAppLocked() || _attachedStore?.IsVaultLockedScreenActive == true)
+        {
+            ClearTransientFocus();
+            return;
+        }
+
+        IsEditorFocused = false;
+        IsSearchFocused = true;
+        if (Breakpoint == WorkspaceBreakpoint.Narrow)
+        {
+            IsSidebarVisible = false;
+            IsInspectorVisible = false;
+        }
+        FocusedPane = WorkspacePaneFocus.List;
+        FocusRequestToken = unchecked(_focusRequestToken + 1);
+    }
+
+    public void ClearTransientFocus()
+    {
+        IsEditorFocused = false;
+        IsSearchFocused = false;
+    }
+
+    public void ResetNavigationAndFocusState()
+    {
+        FocusedPane = null;
+        IsEditorFocused = false;
+        IsSearchFocused = false;
+        _lockedRedactedItemId = null;
+        SelectedItemId = null;
+
+        if (_openTabItemIds.Count > 0)
+        {
+            _openTabItemIds.Clear();
+            PublishOpenTabsChanged();
+        }
+        if (_navigationBackStack.Count > 0)
+        {
+            _navigationBackStack.Clear();
+            PublishBackStackChanged();
+        }
+        if (_navigationForwardStack.Count > 0)
+        {
+            _navigationForwardStack.Clear();
+            PublishForwardStackChanged();
+        }
+        if (_tabTitlesByItemId.Count > 0)
+        {
+            _tabTitlesByItemId.Clear();
+            OnPropertyChanged(nameof(TabTitlesByItemId));
+        }
+    }
+
+    public T WithoutHistoryRecording<T>(Func<T> body)
+    {
+        ArgumentNullException.ThrowIfNull(body);
+        var previous = _isApplyingHistoryOrTabTransition;
+        _isApplyingHistoryOrTabTransition = true;
+        try
+        {
+            return body();
+        }
+        finally
+        {
+            _isApplyingHistoryOrTabTransition = previous;
+        }
+    }
+
+    public bool NavigateBack(Func<string, bool>? selectHandler = null)
+    {
+        return NavigateHistory(forward: false, selectHandler);
+    }
+
+    public bool NavigateForward(Func<string, bool>? selectHandler = null)
+    {
+        return NavigateHistory(forward: true, selectHandler);
+    }
+
+    public string? TabTargetId(bool forward)
+    {
+        if (_openTabItemIds.Count == 0)
+        {
+            return null;
+        }
+        if (_selectedItemId is null)
+        {
+            return forward ? _openTabItemIds[0] : _openTabItemIds[^1];
+        }
+        var currentIndex = _openTabItemIds.FindIndex(id => string.Equals(id, _selectedItemId, StringComparison.Ordinal));
+        if (currentIndex < 0)
+        {
+            return forward ? _openTabItemIds[0] : _openTabItemIds[^1];
+        }
+        var step = forward ? 1 : -1;
+        var nextIndex = (currentIndex + step + _openTabItemIds.Count) % _openTabItemIds.Count;
+        return _openTabItemIds[nextIndex];
+    }
+
+    public bool CloseTab(string? itemId = null, Func<string?, bool>? selectHandler = null)
+    {
+        var targetId = itemId ?? _selectedItemId;
+        if (string.IsNullOrWhiteSpace(targetId))
+        {
+            return false;
+        }
+
+        var removedIndex = _openTabItemIds.FindIndex(id => string.Equals(id, targetId, StringComparison.Ordinal));
+        if (removedIndex >= 0)
+        {
+            _openTabItemIds.RemoveAt(removedIndex);
+            PublishOpenTabsChanged();
+            if (_tabTitlesByItemId.Remove(targetId))
+            {
+                OnPropertyChanged(nameof(TabTitlesByItemId));
+            }
+
+            if (!string.Equals(targetId, _selectedItemId, StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            var searchIndex = removedIndex;
+            while (_openTabItemIds.Count > 0)
+            {
+                var fallbackIndex = Math.Min(searchIndex, _openTabItemIds.Count - 1);
+                var fallbackId = _openTabItemIds[fallbackIndex];
+                var accepted = WithoutHistoryRecording(() =>
+                {
+                    if (selectHandler is not null)
+                    {
+                        return selectHandler(fallbackId);
+                    }
+                    if (_attachedStore is not null)
+                    {
+                        _attachedStore.SelectItem(fallbackId);
+                        return string.Equals(_attachedStore.SelectedItemDetail?.Item.Id, fallbackId, StringComparison.Ordinal);
+                    }
+                    return false;
+                });
+
+                if (accepted)
+                {
+                    TrimAdjacentTopHistoryMatchingCurrentSelection();
+                    return true;
+                }
+
+                RemoveItemFromNavigation(fallbackId);
+                searchIndex = fallbackIndex;
+            }
+
+            return WithoutHistoryRecording(() =>
+            {
+                if (selectHandler is not null)
+                {
+                    return selectHandler(null);
+                }
+                if (_attachedStore is not null)
+                {
+                    _attachedStore.SelectItem(null);
+                    return _attachedStore.SelectedItemDetail is null;
+                }
+                SelectedItemId = null;
+                return true;
+            });
+        }
+
+        if (!string.Equals(targetId, _selectedItemId, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (_tabTitlesByItemId.Remove(targetId))
+        {
+            OnPropertyChanged(nameof(TabTitlesByItemId));
+        }
+
+        return WithoutHistoryRecording(() =>
+        {
+            if (selectHandler is not null)
+            {
+                return selectHandler(null);
+            }
+            if (_attachedStore is not null)
+            {
+                _attachedStore.SelectItem(null);
+                return _attachedStore.SelectedItemDetail is null;
+            }
+            SelectedItemId = null;
+            return true;
+        });
+    }
+
+    public string GetTabTitle(string itemId)
+    {
+        if (string.IsNullOrWhiteSpace(itemId))
+        {
+            return "Item";
+        }
+
+        if (_attachedStore is not null)
+        {
+            if (_attachedStore.IsVaultLockedScreenActive && _attachedStore.IsItemIdVaultIsolated(itemId))
+            {
+                return "Item";
+            }
+
+            if (_attachedStore.SelectedItemDetail is { } selected
+                && string.Equals(selected.Item.Id, itemId, StringComparison.Ordinal))
+            {
+                if (selected.Item.DecryptionLocked || _attachedStore.IsVaultLockedScreenActive)
+                {
+                    return "Item";
+                }
+                if (string.Equals(_selectedItemId, itemId, StringComparison.Ordinal))
+                {
+                    var draft = _attachedStore.DraftTitle?.Trim() ?? string.Empty;
+                    return string.IsNullOrEmpty(draft) ? "Untitled" : draft;
+                }
+                var detailTitle = selected.Item.Title?.Trim() ?? string.Empty;
+                return string.IsNullOrEmpty(detailTitle) ? "Untitled" : detailTitle;
+            }
+
+            var listItem = _attachedStore.Items.FirstOrDefault(i => string.Equals(i.Id, itemId, StringComparison.Ordinal));
+            if (listItem is not null)
+            {
+                if (listItem.DecryptionLocked)
+                {
+                    return "Item";
+                }
+                var title = listItem.Title?.Trim() ?? string.Empty;
+                return string.IsNullOrEmpty(title) ? "Untitled" : title;
+            }
+
+            if (_tabTitlesByItemId.TryGetValue(itemId, out var cachedTitle))
+            {
+                var title = cachedTitle?.Trim() ?? string.Empty;
+                return string.IsNullOrEmpty(title) ? "Untitled" : title;
+            }
+
+            if (!_attachedStore.IsVaultLockedScreenActive && _attachedStore.TryGetItemDetail(itemId) is { } fetched)
+            {
+                if (fetched.Item.DecryptionLocked)
+                {
+                    return "Item";
+                }
+                var title = fetched.Item.Title?.Trim() ?? string.Empty;
+                return string.IsNullOrEmpty(title) ? "Untitled" : title;
+            }
+        }
+        else if (_tabTitlesByItemId.TryGetValue(itemId, out var cachedTitle))
+        {
+            var title = cachedTitle?.Trim() ?? string.Empty;
+            return string.IsNullOrEmpty(title) ? "Untitled" : title;
+        }
+
+        return "Item";
+    }
+
+    public void RemoveItemFromNavigation(string itemId)
+    {
+        if (string.IsNullOrWhiteSpace(itemId))
+        {
+            return;
+        }
+
+        var tabsChanged = _openTabItemIds.RemoveAll(id => string.Equals(id, itemId, StringComparison.Ordinal)) > 0;
+        var titleRemoved = _tabTitlesByItemId.Remove(itemId);
+        var backChanged = FilterHistoryInPlace(_navigationBackStack, itemId);
+        var forwardChanged = FilterHistoryInPlace(_navigationForwardStack, itemId);
+
+        if (tabsChanged)
+        {
+            PublishOpenTabsChanged();
+        }
+        if (titleRemoved)
+        {
+            OnPropertyChanged(nameof(TabTitlesByItemId));
+        }
+        if (backChanged)
+        {
+            PublishBackStackChanged();
+        }
+        if (forwardChanged)
+        {
+            PublishForwardStackChanged();
+        }
+
+        TrimAdjacentTopHistoryMatchingCurrentSelection();
     }
 
     public void ToggleEditorPreview()
@@ -929,6 +1357,54 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
 
     private void OnAttachedStorePropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (IsLayoutAppLocked())
+        {
+            ResetNavigationAndFocusState();
+            FindReplace.Clear(closeBar: true, clearQueries: true);
+            return;
+        }
+
+        if (_attachedStore is not null)
+        {
+            if (e.PropertyName == nameof(WorkspaceStore.IsVaultLockedScreenActive))
+            {
+                if (_attachedStore.IsVaultLockedScreenActive)
+                {
+                    ClearTransientFocus();
+                    SanitizeVaultTabTitles();
+                }
+                else
+                {
+                    ReconcileNavigationWithStore();
+                }
+            }
+            else if (e.PropertyName == nameof(WorkspaceStore.VaultUnlocked))
+            {
+                ReconcileNavigationWithStore();
+            }
+            else if (e.PropertyName == nameof(WorkspaceStore.SelectedItemDetail))
+            {
+                if (_attachedStore.IsRedactingForLock)
+                {
+                    _lockedRedactedItemId ??= _selectedItemId;
+                    SelectedItemId = null;
+                    ClearTransientFocus();
+                    SanitizeVaultTabTitles();
+                }
+                else
+                {
+                    ReconcileSelectedItemWithStore();
+                }
+            }
+            else if (e.PropertyName == nameof(WorkspaceStore.DraftTitle))
+            {
+                if (_selectedItemId is not null)
+                {
+                    OnPropertyChanged(nameof(TabTitlesByItemId));
+                }
+            }
+        }
+
         if (_suppressStoreFindRefresh)
         {
             return;
@@ -941,6 +1417,400 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
         {
             ReconcileFindReplaceWithStore();
         }
+    }
+
+    private void OnAttachedStoreItemsCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        PruneInvalidNavigationItems(clearStoreSelectionIfInvalid: false);
+    }
+
+    private void OnAttachedStoreFilterUpdated()
+    {
+        PruneInvalidNavigationItems(clearStoreSelectionIfInvalid: true);
+    }
+
+    private bool IsLayoutAppLocked()
+    {
+        return _isAppLocked?.Invoke() == true || _attachedStore?.IsAppLocked == true;
+    }
+
+    private bool CanFocusEditor()
+    {
+        if (_attachedStore is null || IsLayoutAppLocked() || _attachedStore.IsVaultLockedScreenActive)
+        {
+            return false;
+        }
+        if (_attachedStore.SelectedItemDetail is not { } detail)
+        {
+            return false;
+        }
+        return !detail.Item.DecryptionLocked && detail.Item.DeletedAt is null;
+    }
+
+    private void ReconcileNavigationWithStore()
+    {
+        if (_attachedStore is null)
+        {
+            return;
+        }
+        if (IsLayoutAppLocked())
+        {
+            ResetNavigationAndFocusState();
+            return;
+        }
+        if (_attachedStore.IsVaultLockedScreenActive)
+        {
+            ClearTransientFocus();
+            SanitizeVaultTabTitles();
+            return;
+        }
+        PruneInvalidNavigationItems(clearStoreSelectionIfInvalid: false);
+        ReconcileSelectedItemWithStore();
+    }
+
+    private void ReconcileSelectedItemWithStore()
+    {
+        if (_attachedStore is null || IsLayoutAppLocked() || _attachedStore.IsVaultLockedScreenActive || _attachedStore.IsRedactingForLock)
+        {
+            return;
+        }
+
+        var detail = _attachedStore.SelectedItemDetail;
+        if (detail is not null && detail.Item.DeletedAt is not null && !_attachedStore.TrashOnlyFilter)
+        {
+            return;
+        }
+
+        var nextId = detail?.Item.Id;
+        var previousId = _selectedItemId;
+        var changed = !string.Equals(previousId, nextId, StringComparison.Ordinal);
+
+        if (changed && !_isApplyingHistoryOrTabTransition)
+        {
+            if (previousId is null
+                && nextId is not null
+                && string.Equals(_lockedRedactedItemId, nextId, StringComparison.Ordinal))
+            {
+                _lockedRedactedItemId = null;
+            }
+            else
+            {
+                _lockedRedactedItemId = null;
+                if (_navigationForwardStack.Count > 0)
+                {
+                    _navigationForwardStack.Clear();
+                    PublishForwardStackChanged();
+                }
+
+                if (previousId is not null
+                    && _attachedStore.IsItemSelectable(previousId)
+                    && (_navigationBackStack.Count == 0
+                        || !string.Equals(_navigationBackStack[^1], previousId, StringComparison.Ordinal)))
+                {
+                    _navigationBackStack.Add(previousId);
+                    PublishBackStackChanged();
+                }
+            }
+        }
+        else if (nextId is not null)
+        {
+            _lockedRedactedItemId = null;
+        }
+
+        SelectedItemId = nextId;
+
+        if (nextId is not null)
+        {
+            if (!_openTabItemIds.Contains(nextId, StringComparer.Ordinal))
+            {
+                _openTabItemIds.Add(nextId);
+                PublishOpenTabsChanged();
+            }
+
+            if (detail is not null
+                && !detail.Item.DecryptionLocked
+                && (!string.IsNullOrEmpty(detail.Item.Title) || !_tabTitlesByItemId.ContainsKey(nextId)))
+            {
+                if (!_tabTitlesByItemId.TryGetValue(nextId, out var existingTitle)
+                    || !string.Equals(existingTitle, detail.Item.Title, StringComparison.Ordinal))
+                {
+                    _tabTitlesByItemId[nextId] = detail.Item.Title;
+                    OnPropertyChanged(nameof(TabTitlesByItemId));
+                }
+            }
+        }
+
+        if (nextId is null || detail?.Item.DecryptionLocked == true || detail?.Item.DeletedAt is not null)
+        {
+            IsEditorFocused = false;
+        }
+
+        if (_isApplyingHistoryOrTabTransition)
+        {
+            TrimAdjacentTopHistoryMatchingCurrentSelection();
+        }
+    }
+
+    private void PruneInvalidNavigationItems(bool clearStoreSelectionIfInvalid)
+    {
+        if (_attachedStore is null || IsLayoutAppLocked() || _attachedStore.IsVaultLockedScreenActive || _attachedStore.IsRedactingForLock)
+        {
+            return;
+        }
+
+        var itemsById = new Dictionary<string, FfiItem>(StringComparer.Ordinal);
+        foreach (var item in _attachedStore.Items)
+        {
+            itemsById[item.Id] = item;
+        }
+
+        var trackedIds = new HashSet<string>(_openTabItemIds, StringComparer.Ordinal);
+        trackedIds.UnionWith(_navigationBackStack);
+        trackedIds.UnionWith(_navigationForwardStack);
+        if (_selectedItemId is not null)
+        {
+            trackedIds.Add(_selectedItemId);
+        }
+
+        var titlesUpdated = false;
+        foreach (var itemId in trackedIds)
+        {
+            if (itemsById.TryGetValue(itemId, out var item))
+            {
+                if (item.DeletedAt is not null && !_attachedStore.TrashOnlyFilter)
+                {
+                    RemovePrunedItem(itemId, clearStoreSelectionIfInvalid);
+                }
+                else if (!item.DecryptionLocked
+                         && (!_tabTitlesByItemId.TryGetValue(itemId, out var existing)
+                             || !string.Equals(existing, item.Title, StringComparison.Ordinal)))
+                {
+                    _tabTitlesByItemId[itemId] = item.Title;
+                    titlesUpdated = true;
+                }
+            }
+            else if (_attachedStore.TryGetItemDetail(itemId) is { } detail
+                     && (detail.Item.DeletedAt is null || _attachedStore.TrashOnlyFilter))
+            {
+                if (!detail.Item.DecryptionLocked
+                    && (!_tabTitlesByItemId.TryGetValue(itemId, out var existing)
+                        || !string.Equals(existing, detail.Item.Title, StringComparison.Ordinal)))
+                {
+                    _tabTitlesByItemId[itemId] = detail.Item.Title;
+                    titlesUpdated = true;
+                }
+            }
+            else
+            {
+                RemovePrunedItem(itemId, clearStoreSelectionIfInvalid);
+            }
+        }
+
+        if (titlesUpdated)
+        {
+            OnPropertyChanged(nameof(TabTitlesByItemId));
+        }
+    }
+
+    private void RemovePrunedItem(string itemId, bool clearStoreSelectionIfInvalid)
+    {
+        RemoveItemFromNavigation(itemId);
+        if (string.Equals(_selectedItemId, itemId, StringComparison.Ordinal))
+        {
+            SelectedItemId = null;
+            IsEditorFocused = false;
+        }
+        if (clearStoreSelectionIfInvalid
+            && _attachedStore is not null
+            && string.Equals(_attachedStore.SelectedItemDetail?.Item.Id, itemId, StringComparison.Ordinal))
+        {
+            WithoutHistoryRecording(() =>
+            {
+                _attachedStore.SelectItem(null);
+                return true;
+            });
+        }
+    }
+
+    private void SanitizeVaultTabTitles()
+    {
+        if (_attachedStore is null || _openTabItemIds.Count == 0)
+        {
+            return;
+        }
+
+        var changed = false;
+        foreach (var tabId in _openTabItemIds)
+        {
+            if (_attachedStore.TryGetItemDetail(tabId) is { } detail && !detail.Item.DecryptionLocked)
+            {
+                if (!_tabTitlesByItemId.TryGetValue(tabId, out var existing)
+                    || !string.Equals(existing, detail.Item.Title, StringComparison.Ordinal))
+                {
+                    _tabTitlesByItemId[tabId] = detail.Item.Title;
+                    changed = true;
+                }
+            }
+            else if (_attachedStore.IsItemIdVaultIsolated(tabId))
+            {
+                if (_tabTitlesByItemId.Remove(tabId))
+                {
+                    changed = true;
+                }
+            }
+        }
+
+        if (changed)
+        {
+            OnPropertyChanged(nameof(TabTitlesByItemId));
+        }
+    }
+
+    private bool NavigateHistory(bool forward, Func<string, bool>? selectHandler)
+    {
+        var sourceStack = forward ? _navigationForwardStack : _navigationBackStack;
+        if (sourceStack.Count == 0)
+        {
+            return false;
+        }
+
+        var previousId = _selectedItemId;
+        var sourceChanged = false;
+        while (sourceStack.Count > 0)
+        {
+            var candidate = sourceStack[^1];
+            sourceStack.RemoveAt(sourceStack.Count - 1);
+            sourceChanged = true;
+
+            if (string.Equals(candidate, previousId, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var accepted = WithoutHistoryRecording(() =>
+            {
+                if (selectHandler is not null)
+                {
+                    return selectHandler(candidate);
+                }
+                if (_attachedStore is not null)
+                {
+                    if (!_attachedStore.IsItemSelectable(candidate))
+                    {
+                        return false;
+                    }
+                    _attachedStore.SelectItem(candidate);
+                    return string.Equals(_attachedStore.SelectedItemDetail?.Item.Id, candidate, StringComparison.Ordinal);
+                }
+                return false;
+            });
+
+            if (accepted)
+            {
+                if (previousId is not null)
+                {
+                    var oppositeStack = forward ? _navigationBackStack : _navigationForwardStack;
+                    if (oppositeStack.Count == 0 || !string.Equals(oppositeStack[^1], previousId, StringComparison.Ordinal))
+                    {
+                        oppositeStack.Add(previousId);
+                    }
+                }
+                TrimAdjacentTopHistoryMatchingCurrentSelection();
+                PublishBackStackChanged();
+                PublishForwardStackChanged();
+                return true;
+            }
+
+            RemoveItemFromNavigation(candidate);
+        }
+
+        if (sourceChanged)
+        {
+            if (forward)
+            {
+                PublishForwardStackChanged();
+            }
+            else
+            {
+                PublishBackStackChanged();
+            }
+        }
+        return false;
+    }
+
+    private void TrimAdjacentTopHistoryMatchingCurrentSelection()
+    {
+        if (_selectedItemId is not { } currentId)
+        {
+            return;
+        }
+
+        var backChanged = false;
+        while (_navigationBackStack.Count > 0 && string.Equals(_navigationBackStack[^1], currentId, StringComparison.Ordinal))
+        {
+            _navigationBackStack.RemoveAt(_navigationBackStack.Count - 1);
+            backChanged = true;
+        }
+        if (backChanged)
+        {
+            PublishBackStackChanged();
+        }
+
+        var forwardChanged = false;
+        while (_navigationForwardStack.Count > 0 && string.Equals(_navigationForwardStack[^1], currentId, StringComparison.Ordinal))
+        {
+            _navigationForwardStack.RemoveAt(_navigationForwardStack.Count - 1);
+            forwardChanged = true;
+        }
+        if (forwardChanged)
+        {
+            PublishForwardStackChanged();
+        }
+    }
+
+    private static bool FilterHistoryInPlace(List<string> stack, string removingId)
+    {
+        var next = new List<string>(stack.Count);
+        foreach (var id in stack)
+        {
+            if (string.Equals(id, removingId, StringComparison.Ordinal))
+            {
+                continue;
+            }
+            if (next.Count == 0 || !string.Equals(next[^1], id, StringComparison.Ordinal))
+            {
+                next.Add(id);
+            }
+        }
+
+        if (next.Count == stack.Count && next.SequenceEqual(stack, StringComparer.Ordinal))
+        {
+            return false;
+        }
+
+        stack.Clear();
+        stack.AddRange(next);
+        return true;
+    }
+
+    private void PublishOpenTabsChanged()
+    {
+        _openTabItemIdsSnapshot = _openTabItemIds.ToArray();
+        OnPropertyChanged(nameof(OpenTabItemIds));
+    }
+
+    private void PublishBackStackChanged()
+    {
+        _navigationBackStackSnapshot = _navigationBackStack.ToArray();
+        OnPropertyChanged(nameof(NavigationBackStack));
+        OnPropertyChanged(nameof(CanNavigateBack));
+    }
+
+    private void PublishForwardStackChanged()
+    {
+        _navigationForwardStackSnapshot = _navigationForwardStack.ToArray();
+        OnPropertyChanged(nameof(NavigationForwardStack));
+        OnPropertyChanged(nameof(CanNavigateForward));
     }
 
     private void ReconcileFindReplaceWithStore()

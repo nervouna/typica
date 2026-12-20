@@ -123,6 +123,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
     private bool _isSyncConfigured;
     private bool _isWatching;
     private FfiWatchReport? _lastWatchReport;
+    private bool _isRedactingForLock;
     private bool _disposed;
 
     public WorkspaceStore(
@@ -185,6 +186,34 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
     public bool IsAppLocked => _isAppLocked?.Invoke() == true;
 
     public bool IsVaultCurrentlyUnlocked => !IsVaultLockedScreenActive && _bridge.IsVaultUnlocked();
+
+    internal bool IsRedactingForLock => _isRedactingForLock;
+
+    internal FfiItemDetail? TryGetItemDetail(string itemId)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(itemId))
+        {
+            return null;
+        }
+        try
+        {
+            return _bridge.GetItem(itemId);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal bool IsItemSelectable(string itemId)
+    {
+        if (_disposed || IsVaultLockedScreenActive || string.IsNullOrWhiteSpace(itemId))
+        {
+            return false;
+        }
+        var detail = TryGetItemDetail(itemId);
+        return detail is not null && (detail.Item.DeletedAt is null || TrashOnlyFilter);
+    }
 
     public void SetLastError(string? message)
     {
@@ -3884,45 +3913,53 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
 
     public void LockVault()
     {
-        _selectionGeneration++;
-        _syncCoordinator?.CancelWatchLoop();
-        CancelSearchInFlight();
-        CancelGraphLoad(resetSnapshot: false);
-        ResetAiStatusState();
-        _syncEndpointGeneration++;
-        ResetRemoteAiAndConfigInFlight(resetPolicyToDefault: true);
-        IsWatching = false;
-        IsSearching = false;
-        SearchIsDegradedFallback = false;
-        SearchUsedModeLabel = null;
-        SearchNotice = null;
-
-        _bridge.LockVault();
-        if (!VaultConfigured || !PinConfigured)
+        _isRedactingForLock = true;
+        try
         {
-            var snapshot = _bridge.ColdStartSnapshot(1);
-            VaultConfigured = snapshot.VaultConfigured;
-            PinConfigured = snapshot.PinConfigured;
+            _selectionGeneration++;
+            _syncCoordinator?.CancelWatchLoop();
+            CancelSearchInFlight();
+            CancelGraphLoad(resetSnapshot: false);
+            ResetAiStatusState();
+            _syncEndpointGeneration++;
+            ResetRemoteAiAndConfigInFlight(resetPolicyToDefault: true);
+            IsWatching = false;
+            IsSearching = false;
+            SearchIsDegradedFallback = false;
+            SearchUsedModeLabel = null;
+            SearchNotice = null;
+
+            _bridge.LockVault();
+            if (!VaultConfigured || !PinConfigured)
+            {
+                var snapshot = _bridge.ColdStartSnapshot(1);
+                VaultConfigured = snapshot.VaultConfigured;
+                PinConfigured = snapshot.PinConfigured;
+            }
+
+            StripVaultNodesFromGraph();
+            SelectedItemDetail = null;
+            SelectedRevisions = [];
+            DraftTitle = string.Empty;
+            DraftContent = string.Empty;
+            HasUnsavedChanges = false;
+            ActiveConflict = null;
+            Items.Clear();
+            DeletedFolders.Clear();
+            DeletedTags.Clear();
+            SearchHits.Clear();
+            OnPropertyChanged(nameof(Items));
+            OnPropertyChanged(nameof(DeletedFolders));
+            OnPropertyChanged(nameof(DeletedTags));
+            OnPropertyChanged(nameof(SearchHits));
+
+            VaultUnlocked = false;
+            IsVaultLockedScreenActive = VaultConfigured || PinConfigured;
         }
-
-        StripVaultNodesFromGraph();
-        SelectedItemDetail = null;
-        SelectedRevisions = [];
-        DraftTitle = string.Empty;
-        DraftContent = string.Empty;
-        HasUnsavedChanges = false;
-        ActiveConflict = null;
-        Items.Clear();
-        DeletedFolders.Clear();
-        DeletedTags.Clear();
-        SearchHits.Clear();
-        OnPropertyChanged(nameof(Items));
-        OnPropertyChanged(nameof(DeletedFolders));
-        OnPropertyChanged(nameof(DeletedTags));
-        OnPropertyChanged(nameof(SearchHits));
-
-        VaultUnlocked = false;
-        IsVaultLockedScreenActive = VaultConfigured || PinConfigured;
+        finally
+        {
+            _isRedactingForLock = false;
+        }
     }
 
     public bool UnlockVault(string passphrase)
