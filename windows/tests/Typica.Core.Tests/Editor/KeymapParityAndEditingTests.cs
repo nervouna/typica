@@ -334,4 +334,225 @@ public sealed class KeymapParityAndEditingTests
             },
             workspaceCommands);
     }
+
+    private static FfiCommandInvocation DirectInvocation(
+        string commandId,
+        uint count = 1,
+        string? register = null,
+        string? argsJson = null) =>
+        new(commandId, count, register, null, null, null, null, argsJson);
+
+    [Fact]
+    public void VimDirectMoveLineNumberOverridesAndFallbacks()
+    {
+        var executor = new TypicaEditingCommandExecutor();
+        var buffer = new TestableTextBuffer("  first\n    second\nthird\n  fourth");
+
+        executor.Execute(DirectInvocation("vim.move_line_number", argsJson: "{\"line\":2}"), buffer);
+        Assert.Equal(new Utf16Range(12, 0), buffer.SelectedUtf16Range);
+
+        executor.Execute(DirectInvocation("vim.move_line_number", count: 5, argsJson: "{\"line\":1}"), buffer);
+        Assert.Equal(new Utf16Range(2, 0), buffer.SelectedUtf16Range);
+
+        executor.Execute(DirectInvocation("vim.move_line_number", count: 3), buffer);
+        Assert.Equal(new Utf16Range(19, 0), buffer.SelectedUtf16Range);
+
+        executor.Execute(DirectInvocation("vim.move_line_number"), buffer);
+        Assert.Equal(new Utf16Range(25, 0), buffer.SelectedUtf16Range);
+
+        const string overrides =
+            "{\"version\":1,\"presets\":{\"vim\":{\"normal\":[{\"keys\":\"Ctrl+g\",\"command\":\"vim.move_line_number\",\"args\":{\"line\":2}},{\"keys\":\"Ctrl+e\",\"command\":\"vim.move_line_number\"}]}}}";
+        using var controller = new TypicaKeymapController(
+            FfiKeymapMode.Vim,
+            new TsfImeCoordinator(new NoOpTsfInputMethodSwitcher()),
+            overrides);
+        buffer.SelectedUtf16Range = new Utf16Range(0, 0);
+
+        executor.HandleKey(new KeyInputEvent("g", Ctrl: true), controller, buffer);
+        Assert.Equal(new Utf16Range(12, 0), buffer.SelectedUtf16Range);
+
+        executor.HandleKey(new KeyInputEvent("e", Ctrl: true), controller, buffer);
+        Assert.Equal(new Utf16Range(25, 0), buffer.SelectedUtf16Range);
+
+        buffer.Reset("aa\nbb\ncc");
+        executor.HandleKey(new KeyInputEvent("v"), controller, buffer);
+        executor.Execute(
+            DirectInvocation("vim.move_line_number", count: 2),
+            buffer,
+            FfiKeymapMode.Vim,
+            FfiVimMode.Visual,
+            FfiVimMode.Visual);
+        Assert.Equal(new Utf16Range(0, 4), buffer.SelectedUtf16Range);
+    }
+
+    [Fact]
+    public void VimDirectLineAndToLineEndOperatorOverridesAndDotRepeat()
+    {
+        var executor = new TypicaEditingCommandExecutor();
+        var buffer = new TestableTextBuffer("one\ntwo\nthree\nfour");
+
+        executor.Execute(DirectInvocation("vim.yank_line", count: 2, register: "a"), buffer);
+        Assert.Equal("one\ntwo\nthree\nfour", buffer.BufferText);
+        Assert.Equal("one\ntwo\n", buffer.Clipboard);
+
+        executor.Execute(DirectInvocation("vim.delete_line"), buffer);
+        Assert.Equal("two\nthree\nfour", buffer.BufferText);
+        Assert.Equal("one\n", buffer.Clipboard);
+
+        executor.Execute(DirectInvocation("vim.repeat_last"), buffer);
+        Assert.Equal("three\nfour", buffer.BufferText);
+        Assert.Equal("two\n", buffer.Clipboard);
+
+        executor.Execute(DirectInvocation("vim.put_after", register: "a"), buffer);
+        Assert.Equal("three\none\ntwo\nfour", buffer.BufferText);
+
+        buffer.Reset("alpha beta\ngamma delta", new Utf16Range(6, 0));
+        executor.Execute(DirectInvocation("vim.delete_to_line_end"), buffer);
+        Assert.Equal("alpha \ngamma delta", buffer.BufferText);
+        Assert.Equal("beta", buffer.Clipboard);
+
+        buffer.SelectedUtf16Range = new Utf16Range(13, 0);
+        executor.Execute(DirectInvocation("vim.repeat_last"), buffer);
+        Assert.Equal("alpha \ngamma ", buffer.BufferText);
+
+        const string overrides =
+            "{\"version\":1,\"presets\":{\"vim\":{\"normal\":[{\"keys\":\"Ctrl+l\",\"command\":\"vim.change_line\"},{\"keys\":\"Ctrl+k\",\"command\":\"vim.change_to_line_end\"}]}}}";
+        using var controller = new TypicaKeymapController(
+            FfiKeymapMode.Vim,
+            new TsfImeCoordinator(new NoOpTsfInputMethodSwitcher()),
+            overrides);
+        buffer.Reset("first\nsecond\nthird", new Utf16Range(1, 0));
+
+        var changeLineOutcome = executor.HandleKey(new KeyInputEvent("l", Ctrl: true), controller, buffer);
+        Assert.Equal(FfiVimMode.Insert, changeLineOutcome.VimMode);
+        Assert.Equal("\nsecond\nthird", buffer.BufferText);
+        Assert.Equal("first\n", buffer.Clipboard);
+        buffer.ReplaceUtf16Range(buffer.SelectedUtf16Range, "replaced");
+        executor.HandleKey(new KeyInputEvent("escape"), controller, buffer);
+        Assert.Equal(FfiVimMode.Normal, controller.VimMode);
+        Assert.Equal("replaced\nsecond\nthird", buffer.BufferText);
+
+        executor.HandleKey(new KeyInputEvent("j"), controller, buffer);
+        executor.HandleKey(new KeyInputEvent("."), controller, buffer);
+        Assert.Equal("replaced\nreplaced\nthird", buffer.BufferText);
+
+        buffer.Reset("head tail1\nlead tail2", new Utf16Range(5, 0));
+        var changeEndOutcome = executor.HandleKey(new KeyInputEvent("k", Ctrl: true), controller, buffer);
+        Assert.Equal(FfiVimMode.Insert, changeEndOutcome.VimMode);
+        Assert.Equal("head \nlead tail2", buffer.BufferText);
+        Assert.Equal("tail1", buffer.Clipboard);
+        buffer.ReplaceUtf16Range(buffer.SelectedUtf16Range, "NEW");
+        executor.HandleKey(new KeyInputEvent("escape"), controller, buffer);
+        Assert.Equal(FfiVimMode.Normal, controller.VimMode);
+        Assert.Equal("head NEW\nlead tail2", buffer.BufferText);
+
+        buffer.SelectedUtf16Range = new Utf16Range(14, 0);
+        executor.HandleKey(new KeyInputEvent("."), controller, buffer);
+        Assert.Equal("head NEW\nlead NEW", buffer.BufferText);
+
+        buffer.Reset("a\nb\nc", new Utf16Range(0, 0));
+        executor.Execute(DirectInvocation("vim.indent_line", count: 2), buffer);
+        Assert.Equal("  a\n  b\nc", buffer.BufferText);
+
+        buffer.SelectedUtf16Range = new Utf16Range(8, 0);
+        executor.Execute(DirectInvocation("vim.repeat_last"), buffer);
+        Assert.Equal("  a\n  b\n  c", buffer.BufferText);
+
+        buffer.SelectedUtf16Range = new Utf16Range(0, 0);
+        executor.Execute(DirectInvocation("vim.outdent_line", count: 2), buffer);
+        Assert.Equal("a\nb\n  c", buffer.BufferText);
+
+        buffer.SelectedUtf16Range = new Utf16Range(4, 0);
+        executor.Execute(DirectInvocation("vim.repeat_last"), buffer);
+        Assert.Equal("a\nb\nc", buffer.BufferText);
+    }
+
+    [Fact]
+    public void VimDirectMotionOperatorsVisualSelectionFallbackAndNoTargetNoOp()
+    {
+        var executor = new TypicaEditingCommandExecutor();
+        var buffer = new TestableTextBuffer("  hello\n  world", new Utf16Range(2, 0));
+
+        executor.Execute(DirectInvocation("vim.delete_line"), buffer);
+        Assert.Equal("  world", buffer.BufferText);
+        Assert.Equal("  hello\n", buffer.Clipboard);
+
+        buffer.Reset("  hello\n  world", new Utf16Range(2, 0));
+        foreach (var cmd in new[]
+        {
+            "vim.delete_motion",
+            "vim.change_motion",
+            "vim.yank_motion",
+            "vim.indent_motion",
+            "vim.outdent_motion"
+        })
+        {
+            executor.Execute(DirectInvocation(cmd), buffer, FfiKeymapMode.Vim, FfiVimMode.Normal, FfiVimMode.Normal);
+            Assert.Equal("  hello\n  world", buffer.BufferText);
+            Assert.Equal(new Utf16Range(2, 0), buffer.SelectedUtf16Range);
+            Assert.Equal("  hello\n", buffer.Clipboard);
+        }
+
+        buffer.SelectedUtf16Range = new Utf16Range(2, 5);
+        executor.Execute(DirectInvocation("vim.delete_motion"), buffer, FfiKeymapMode.Vim, FfiVimMode.Normal, FfiVimMode.Normal);
+        Assert.Equal("  hello\n  world", buffer.BufferText);
+
+        buffer.SelectedUtf16Range = new Utf16Range(2, 0);
+        executor.Execute(DirectInvocation("vim.delete_motion"), buffer, FfiKeymapMode.Vim, FfiVimMode.Visual, FfiVimMode.Normal);
+        Assert.Equal("  hello\n  world", buffer.BufferText);
+
+        buffer.SelectedUtf16Range = new Utf16Range(2, 5);
+        executor.Execute(DirectInvocation("vim.yank_motion"), buffer, FfiKeymapMode.Vim, FfiVimMode.Visual, FfiVimMode.Normal);
+        Assert.Equal("  hello\n  world", buffer.BufferText);
+        Assert.Equal("hello", buffer.Clipboard);
+
+        buffer.SelectedUtf16Range = new Utf16Range(2, 5);
+        executor.Execute(DirectInvocation("vim.delete_motion"), buffer, FfiKeymapMode.Vim, FfiVimMode.Visual, FfiVimMode.Normal);
+        Assert.Equal("  \n  world", buffer.BufferText);
+        Assert.Equal("hello", buffer.Clipboard);
+
+        buffer.Reset("alpha beta", new Utf16Range(6, 4));
+        executor.Execute(DirectInvocation("vim.change_motion"), buffer, FfiKeymapMode.Vim, FfiVimMode.Visual, FfiVimMode.Insert);
+        Assert.Equal("alpha ", buffer.BufferText);
+        Assert.Equal("beta", buffer.Clipboard);
+        buffer.ReplaceUtf16Range(buffer.SelectedUtf16Range, "gamma");
+        executor.Execute(DirectInvocation("vim.enter_normal"), buffer, FfiKeymapMode.Vim, FfiVimMode.Insert, FfiVimMode.Normal);
+        Assert.Equal("alpha gamma", buffer.BufferText);
+
+        buffer.SelectedUtf16Range = new Utf16Range(0, 0);
+        executor.Execute(DirectInvocation("vim.repeat_last"), buffer, FfiKeymapMode.Vim, FfiVimMode.Normal, FfiVimMode.Normal);
+        Assert.Equal("alpha gamma", buffer.BufferText);
+
+        buffer.Reset("one\ntwo\nthree", new Utf16Range(0, 6));
+        executor.Execute(DirectInvocation("vim.indent_motion"), buffer, FfiKeymapMode.Vim, FfiVimMode.Visual, FfiVimMode.Normal);
+        Assert.Equal("  one\n  two\nthree", buffer.BufferText);
+
+        buffer.SelectedUtf16Range = new Utf16Range(0, 10);
+        executor.Execute(DirectInvocation("vim.outdent_motion"), buffer, FfiKeymapMode.Vim, FfiVimMode.Visual, FfiVimMode.Normal);
+        Assert.Equal("one\ntwo\nthree", buffer.BufferText);
+
+        buffer.SelectedUtf16Range = new Utf16Range(0, 8);
+        executor.Execute(DirectInvocation("vim.yank_motion", register: "b"), buffer, FfiKeymapMode.Vim, FfiVimMode.VisualLine, FfiVimMode.Normal);
+        Assert.Equal("one\ntwo\n", buffer.Clipboard);
+
+        buffer.SelectedUtf16Range = new Utf16Range(0, 4);
+        executor.Execute(DirectInvocation("vim.delete_motion"), buffer, FfiKeymapMode.Vim, FfiVimMode.VisualLine, FfiVimMode.Normal);
+        Assert.Equal("two\nthree", buffer.BufferText);
+
+        buffer.SelectedUtf16Range = new Utf16Range(0, 0);
+        executor.Execute(DirectInvocation("vim.delete_motion"), buffer, FfiKeymapMode.Vim, FfiVimMode.VisualLine, FfiVimMode.Normal);
+        Assert.Equal("three", buffer.BufferText);
+
+        buffer.SelectedUtf16Range = new Utf16Range(0, 0);
+        executor.Execute(DirectInvocation("vim.indent_motion"), buffer, FfiKeymapMode.Vim, FfiVimMode.VisualLine, FfiVimMode.Normal);
+        Assert.Equal("  three", buffer.BufferText);
+
+        buffer.SelectedUtf16Range = new Utf16Range(0, 0);
+        executor.Execute(DirectInvocation("vim.outdent_motion"), buffer, FfiKeymapMode.Vim, FfiVimMode.VisualLine, FfiVimMode.Normal);
+        Assert.Equal("three", buffer.BufferText);
+
+        buffer.SelectedUtf16Range = new Utf16Range(0, 5);
+        executor.Execute(DirectInvocation("vim.change_motion"), buffer, FfiKeymapMode.Vim, FfiVimMode.VisualLine, FfiVimMode.Insert);
+        Assert.Equal(string.Empty, buffer.BufferText);
+    }
 }
