@@ -523,3 +523,79 @@ fn emacs_kill_ring_capacity_count_pop_and_readonly_yank_guards() {
     assert!(ro_pop.transform.is_none());
     assert!(!ring3.is_yank_pop_eligible());
 }
+
+#[test]
+fn emacs_mark_ring_tracks_buffer_insertions_deletions_and_exchange() {
+    let mut h = EmacsHarness::new("abcdef", 5);
+    h.press(ctrl_space());
+    assert_eq!(h.editor.current_mark(), Some(5));
+    assert!(h.editor.is_region_active());
+
+    h.text = "bcdef".to_string();
+    h.cursor = 2;
+    h.editor.adjust_marks_for_edit(0, 1, 0);
+    assert_eq!(h.editor.current_mark(), Some(4));
+    assert!(h.editor.is_region_active());
+
+    h.press(ctrl('x'));
+    h.press(ctrl('x'));
+    assert_eq!(h.cursor, 4);
+    assert_eq!(h.editor.current_mark(), Some(2));
+    assert!(h.editor.is_region_active());
+
+    h.text = "bXYcdef".to_string();
+    h.editor.adjust_marks_for_edit(1, 0, 2);
+    assert_eq!(h.editor.current_mark(), Some(4));
+
+    h.cursor = 6;
+    h.press(ctrl_space());
+    assert_eq!(h.editor.current_mark(), Some(6));
+    assert_eq!(h.editor.mark_ring().len(), 2);
+
+    h.press(ctrl('g'));
+    assert!(!h.editor.is_region_active());
+
+    h.text = "bZef".to_string();
+    h.editor.adjust_marks_for_edit(1, 4, 1);
+    assert!(!h.editor.is_region_active());
+    assert_eq!(h.editor.current_mark(), Some(3));
+
+    h.press(ctrl('u'));
+    h.press(ctrl_space());
+    assert_eq!(h.cursor, 3);
+    assert_eq!(h.editor.current_mark(), Some(1));
+
+    h.press(ctrl('u'));
+    h.press(ctrl_space());
+    assert_eq!(h.cursor, 1);
+    assert_eq!(h.editor.current_mark(), None);
+}
+
+#[test]
+fn emacs_copy_region_preserves_forward_and_backward_selection_point() {
+    let mut state = EmacsEditorState::new();
+    let forward = state.execute_with_point(
+        "abcdef",
+        1,
+        3,
+        4,
+        true,
+        &CommandInvocation::simple(CommandId::EmacsCopyRegion),
+    );
+    assert!(forward.handled);
+    assert_eq!(forward.clipboard_write.as_deref(), Some("bcd"));
+    assert_eq!(forward.selection, Some((4, 0)));
+    assert_eq!(state.kill_ring_top(), Some("bcd"));
+
+    let backward = state.execute_with_point(
+        "abcdef",
+        1,
+        3,
+        1,
+        true,
+        &CommandInvocation::simple(CommandId::EmacsCopyRegion),
+    );
+    assert!(backward.handled);
+    assert_eq!(backward.clipboard_write.as_deref(), Some("bcd"));
+    assert_eq!(backward.selection, Some((1, 0)));
+}

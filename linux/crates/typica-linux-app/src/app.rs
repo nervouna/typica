@@ -2818,6 +2818,21 @@ impl AppContext {
                 }
             }
         }
+        if matches!(
+            kind,
+            None | Some(ItemKind::Markdown) | Some(ItemKind::Plaintext)
+        ) && !edits.is_empty()
+        {
+            let mut guard = ctx.borrow_mut();
+            guard.emacs_editor.invalidate_yank_pop();
+            for edit in edits.iter().rev() {
+                let deleted = edit.char_end.saturating_sub(edit.char_start);
+                let inserted = edit.replacement.chars().count();
+                guard
+                    .emacs_editor
+                    .adjust_marks_for_edit(edit.char_start, deleted, inserted);
+            }
+        }
         Self::sync_find_replace_ui(ctx, select_find_match, false);
     }
 
@@ -4863,10 +4878,14 @@ impl AppContext {
             let (emacs_cursor, emacs_sel_len) =
                 emacs_editor_cursor_and_selection(inv.command, point_char, selection_range);
             let mut guard = ctx.borrow_mut();
-            let outcome =
-                guard
-                    .emacs_editor
-                    .execute(&text, emacs_cursor, emacs_sel_len, editable, inv);
+            let outcome = guard.emacs_editor.execute_with_point(
+                &text,
+                emacs_cursor,
+                emacs_sel_len,
+                point_char,
+                editable,
+                inv,
+            );
             (outcome, guard.suppress_yank_invalidation.clone())
         };
 
@@ -6242,6 +6261,44 @@ pub fn build_application() -> adw::Application {
                     .layout_mut()
                     .draft
                     .title_draft = entry.text().to_string();
+            });
+        }
+
+        {
+            let ctx_ref = ctx.clone();
+            let sync_flag = sync_programmatic_edit.clone();
+            editor_buffer.connect_insert_text(move |_buf, location, text| {
+                if sync_flag.get() {
+                    return;
+                }
+                let edit_start = location.offset().max(0) as usize;
+                let inserted_chars = text.chars().count();
+                if inserted_chars > 0 {
+                    let mut guard = ctx_ref.borrow_mut();
+                    guard
+                        .emacs_editor
+                        .adjust_marks_for_edit(edit_start, 0, inserted_chars);
+                }
+            });
+        }
+
+        {
+            let ctx_ref = ctx.clone();
+            let sync_flag = sync_programmatic_edit.clone();
+            editor_buffer.connect_delete_range(move |_buf, start, end| {
+                if sync_flag.get() {
+                    return;
+                }
+                let start_char = start.offset().max(0) as usize;
+                let end_char = end.offset().max(0) as usize;
+                let edit_start = start_char.min(end_char);
+                let deleted_chars = end_char.max(start_char).saturating_sub(edit_start);
+                if deleted_chars > 0 {
+                    let mut guard = ctx_ref.borrow_mut();
+                    guard
+                        .emacs_editor
+                        .adjust_marks_for_edit(edit_start, deleted_chars, 0);
+                }
             });
         }
 

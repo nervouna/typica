@@ -88,6 +88,37 @@ impl EmacsEditorState {
         self.last_yank = None;
     }
 
+    pub fn adjust_marks_for_edit(
+        &mut self,
+        edit_start_char: usize,
+        deleted_chars: usize,
+        inserted_chars: usize,
+    ) {
+        if (deleted_chars == 0 && inserted_chars == 0) || self.mark_ring.is_empty() {
+            return;
+        }
+        let was_active = self.mark_ring.is_region_active();
+        let del_end = edit_start_char.saturating_add(deleted_chars);
+        let mut popped = Vec::with_capacity(self.mark_ring.len());
+        while let Some(pos) = self.mark_ring.pop() {
+            let adjusted = if pos >= del_end {
+                pos.saturating_sub(deleted_chars)
+                    .saturating_add(inserted_chars)
+            } else if pos > edit_start_char {
+                edit_start_char
+            } else {
+                pos
+            };
+            popped.push(adjusted);
+        }
+        for pos in popped.into_iter().rev() {
+            self.mark_ring.push(pos);
+        }
+        if !was_active {
+            self.mark_ring.deactivate();
+        }
+    }
+
     pub fn push_kill(&mut self, text: String) {
         if text.is_empty() {
             return;
@@ -103,6 +134,25 @@ impl EmacsEditorState {
         text: &str,
         cursor_char: usize,
         selection_len: usize,
+        editable: bool,
+        invocation: &CommandInvocation,
+    ) -> EmacsEditorOutcome {
+        self.execute_with_point(
+            text,
+            cursor_char,
+            selection_len,
+            cursor_char,
+            editable,
+            invocation,
+        )
+    }
+
+    pub fn execute_with_point(
+        &mut self,
+        text: &str,
+        cursor_char: usize,
+        selection_len: usize,
+        point_char: usize,
         editable: bool,
         invocation: &CommandInvocation,
     ) -> EmacsEditorOutcome {
@@ -170,7 +220,7 @@ impl EmacsEditorState {
                 } else {
                     EmacsEditorOutcome {
                         handled: true,
-                        selection: (selection_len > 0).then(|| (cursor_char.min(total), 0)),
+                        selection: (selection_len > 0).then(|| (point_char.min(total), 0)),
                         ..Default::default()
                     }
                 }
@@ -188,7 +238,7 @@ impl EmacsEditorState {
                 EmacsEditorOutcome {
                     handled: true,
                     clipboard_write,
-                    selection: (selection_len > 0).then(|| (cursor_char.min(total), 0)),
+                    selection: (selection_len > 0).then(|| (point_char.min(total), 0)),
                     ..Default::default()
                 }
             }
@@ -311,7 +361,7 @@ impl EmacsEditorState {
                 let total = text.chars().count();
                 EmacsEditorOutcome {
                     handled: true,
-                    selection: (selection_len > 0).then(|| (cursor_char.min(total), 0)),
+                    selection: (selection_len > 0).then(|| (point_char.min(total), 0)),
                     quit_requested: true,
                     ..Default::default()
                 }
