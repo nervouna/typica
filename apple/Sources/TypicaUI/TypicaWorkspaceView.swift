@@ -114,7 +114,7 @@ public struct TypicaWorkspaceView: View {
         isBackwardPrompt: Bool,
         dispatcher: WorkspaceCommandDispatcher
     ) -> String {
-        let commandId = isBackwardPrompt ? "vim.search_next" : "editor.find_next"
+        let commandId = isBackwardPrompt ? "editor.find_prev" : "editor.find_next"
         dispatcher.execute(commandId: commandId)
         return commandId
     }

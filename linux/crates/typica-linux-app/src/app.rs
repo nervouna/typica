@@ -595,7 +595,7 @@ fn should_focus_find_entry_for_command(
 fn find_entry_activate_command(initial_direction: VimSearchDirection) -> CommandId {
     match initial_direction {
         VimSearchDirection::Forward => CommandId::EditorFindNext,
-        VimSearchDirection::Backward => CommandId::VimSearchNext,
+        VimSearchDirection::Backward => CommandId::EditorFindPrev,
     }
 }
 
@@ -7772,7 +7772,7 @@ mod tests {
         );
         assert_eq!(
             find_entry_activate_command(VimSearchDirection::Backward),
-            CommandId::VimSearchNext
+            CommandId::EditorFindPrev
         );
 
         let alt = KeyModifiers {

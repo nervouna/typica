@@ -1605,14 +1605,14 @@ final class WorkspaceCommandEditorWiringTests: XCTestCase {
             isBackwardPrompt: ctx.layout.isEditorFindPromptBackward,
             dispatcher: ctx.dispatcher
         )
-        XCTAssertEqual(submit1, "vim.search_next")
+        XCTAssertEqual(submit1, "editor.find_prev")
         XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 29, length: 5))
 
         let submit2 = TypicaWorkspaceView.dispatchEditorFindSubmit(
             isBackwardPrompt: ctx.layout.isEditorFindPromptBackward,
             dispatcher: ctx.dispatcher
         )
-        XCTAssertEqual(submit2, "vim.search_next")
+        XCTAssertEqual(submit2, "editor.find_prev")
         XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 18, length: 5))
 
         ctx.layout.closeEditorFind()
@@ -1655,5 +1655,56 @@ final class WorkspaceCommandEditorWiringTests: XCTestCase {
         XCTAssertTrue(ctx.layout.isEditorFindPromptBackward)
         ctx.dispatcher.execute(commandId: "emacs.isearch_backward")
         XCTAssertFalse(ctx.layout.isEditorFindPromptBackward)
+    }
+
+    func testVimSearchPrevEmptyQueryPromptSubmitsBackwardWithoutMutatingForwardDirection() throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        let note = try ctx.store.createItem(
+            title: "Vim N Empty Query Note",
+            content: "lead alpha middle alpha tail alpha end",
+            kind: .markdown
+        )
+        XCTAssertTrue(ctx.dispatcher.selectItem(note.item.id))
+
+        XCTAssertEqual(ctx.layout.vimSearchDirection, .forward)
+        XCTAssertTrue(ctx.layout.editorFindQuery.isEmpty)
+        ctx.layout.editorSelectionStart = 14
+        ctx.layout.editorSelectionLength = 0
+
+        ctx.dispatcher.execute(commandId: "vim.search_prev")
+        XCTAssertEqual(ctx.layout.vimSearchDirection, .forward)
+        XCTAssertTrue(ctx.layout.isEditorFindPresented)
+        XCTAssertTrue(ctx.layout.isEditorFindPromptBackward)
+
+        ctx.layout.updateEditorFindQuery("alpha")
+        XCTAssertEqual(ctx.layout.editorFindMatchCount, 3)
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 5, length: 5))
+        XCTAssertEqual(ctx.layout.editorSelectionStart, 5)
+        XCTAssertEqual(ctx.layout.editorSelectionLength, 5)
+
+        let submit1 = TypicaWorkspaceView.dispatchEditorFindSubmit(
+            isBackwardPrompt: ctx.layout.isEditorFindPromptBackward,
+            dispatcher: ctx.dispatcher
+        )
+        XCTAssertEqual(submit1, "editor.find_prev")
+        XCTAssertEqual(ctx.layout.vimSearchDirection, .forward)
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 29, length: 5))
+
+        let submit2 = TypicaWorkspaceView.dispatchEditorFindSubmit(
+            isBackwardPrompt: ctx.layout.isEditorFindPromptBackward,
+            dispatcher: ctx.dispatcher
+        )
+        XCTAssertEqual(submit2, "editor.find_prev")
+        XCTAssertEqual(ctx.layout.vimSearchDirection, .forward)
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 18, length: 5))
+
+        ctx.dispatcher.execute(commandId: "vim.search_next")
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 29, length: 5))
+
+        ctx.dispatcher.execute(commandId: "vim.search_prev")
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 18, length: 5))
+        XCTAssertEqual(ctx.layout.vimSearchDirection, .forward)
     }
 }
