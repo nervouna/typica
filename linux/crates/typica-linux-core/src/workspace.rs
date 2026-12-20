@@ -60,9 +60,9 @@ use crate::keyring::{
     SecretKeyring,
 };
 use crate::layout::{
-    AdaptiveLayoutState, DraftConflict, DraftResolution, FocusPane, indent_text_lines,
-    insert_markdown_link, outdent_text_lines, toggle_markdown_bold, toggle_markdown_code,
-    toggle_markdown_italic,
+    AdaptiveLayoutState, DraftConflict, DraftResolution, FocusPane, SplitOrientation,
+    indent_text_lines, insert_markdown_link, outdent_text_lines, toggle_markdown_bold,
+    toggle_markdown_code, toggle_markdown_italic,
 };
 pub use crate::layout::{
     EditorFindReplaceState, EditorMatchRange, EditorPresentationMode, compute_editor_find_matches,
@@ -1453,6 +1453,7 @@ impl LinuxWorkspaceState {
         self.last_synced_seq = last_synced_seq;
         self.cold_start_latency_ms = Some(elapsed_ms);
         self.layout.draft.reconcile(last_open_item.as_ref());
+        self.layout.sync_active_split_item();
         if let Some(ref detail) = last_open_item
             && detail.item.deleted_at.is_none()
         {
@@ -1708,7 +1709,7 @@ impl LinuxWorkspaceState {
             self.graph_state.cancel_resolve();
             self.refresh_selected_revisions()?;
             self.sync_find_replace_with_active_item(false);
-            return match item_id {
+            let res = match item_id {
                 Some(id) => {
                     let detail = self.get_item_snapshot(id)?;
                     if let Some(ref d) = detail
@@ -1720,6 +1721,8 @@ impl LinuxWorkspaceState {
                 }
                 None => Ok(None),
             };
+            self.layout.sync_active_split_item();
+            return res;
         }
 
         let prev_non_trashed = self
@@ -1744,6 +1747,7 @@ impl LinuxWorkspaceState {
 
         let Some(id) = item_id else {
             self.layout.draft.select_none();
+            self.layout.sync_active_split_item();
             self.layout.reset_cursor_tracking();
             self.layout.close_share_sheet();
             self.layout.find_replace.clear(true, false);
@@ -1784,6 +1788,7 @@ impl LinuxWorkspaceState {
                 }
             }
         }
+        self.layout.sync_active_split_item();
         self.refresh_selected_revisions()?;
         self.sync_find_replace_with_active_item(true);
         Ok(detail)
@@ -1791,6 +1796,7 @@ impl LinuxWorkspaceState {
 
     pub fn reconcile_selected_item(&mut self, detail: &ItemViewDetail) -> DraftResolution {
         let res = self.layout.draft.reconcile(Some(detail));
+        self.layout.sync_active_split_item();
         self.sync_find_replace_with_active_item(false);
         res
     }
@@ -2512,6 +2518,8 @@ impl LinuxWorkspaceState {
             self.clear_selected_revisions();
         }
         self.layout.remove_item_from_navigation(id);
+        self.layout.remove_item_from_split(id);
+        self.reconcile_split_panes()?;
         if self.share_state.active_item_id.as_deref() == Some(id) {
             self.layout.close_share_sheet();
             self.share_state.reset_for_item_change();
@@ -3437,6 +3445,7 @@ impl LinuxWorkspaceState {
         self.reload_filtered_items()?;
         self.refresh_selected_revisions()?;
         self.sync_find_replace_with_active_item(false);
+        self.reconcile_split_panes()?;
         Ok(true)
     }
 
@@ -3478,6 +3487,7 @@ impl LinuxWorkspaceState {
             self.layout.draft.reconcile(detail.as_ref());
         }
         self.sync_find_replace_with_active_item(false);
+        self.reconcile_split_panes()?;
         self.refresh_selected_revisions()?;
         self.reload_filtered_items()
     }
@@ -3604,6 +3614,7 @@ impl LinuxWorkspaceState {
         }
         self.refresh_selected_revisions()?;
         self.sync_find_replace_with_active_item(false);
+        self.reconcile_split_panes()?;
         Ok(true)
     }
 
@@ -3989,6 +4000,7 @@ impl LinuxWorkspaceState {
             let latest = self.get_item_snapshot(&selected_id)?;
             self.layout.draft.reconcile(latest.as_ref());
         }
+        self.reconcile_split_panes()?;
         self.refresh_selected_revisions()?;
         Ok(SyncReport {
             pulled_changes: rep.entries_applied as u64,
@@ -4035,6 +4047,7 @@ impl LinuxWorkspaceState {
             let latest = self.get_item_snapshot(&selected_id)?;
             self.layout.draft.reconcile(latest.as_ref());
         }
+        self.reconcile_split_panes()?;
         self.refresh_selected_revisions()?;
         Ok(SyncReport {
             pulled_changes: 0,
@@ -4089,6 +4102,7 @@ impl LinuxWorkspaceState {
             let latest = self.get_item_snapshot(&selected_id)?;
             self.layout.draft.reconcile(latest.as_ref());
         }
+        self.reconcile_split_panes()?;
         self.refresh_selected_revisions()?;
         Ok(res.report)
     }
@@ -4150,6 +4164,7 @@ impl LinuxWorkspaceState {
             let latest = self.get_item_snapshot(&selected_id)?;
             self.layout.draft.reconcile(latest.as_ref());
         }
+        self.reconcile_split_panes()?;
         self.refresh_selected_revisions()?;
         Ok(SyncReport {
             pulled_changes: res.pulled_changes,
@@ -5409,6 +5424,187 @@ impl LinuxWorkspaceState {
         }
     }
 
+    fn is_item_vault_locked(&self, item_id: &str) -> Result<bool, LinuxCoreError> {
+        if self.is_vault_unlocked() {
+            return Ok(false);
+        }
+        let Some(item) = self.storage.get_item(item_id)? else {
+            return Ok(false);
+        };
+        Ok(item.encryption_mode == EncryptionMode::E2eeV1
+            || self.is_vault_folder(item.folder_id.as_deref())?)
+    }
+
+    fn ensure_split_panes_vault_unlocked(&self) -> Result<(), LinuxCoreError> {
+        if self.layout.draft.locked {
+            return Err(LinuxCoreError::VaultLocked(
+                "vault must be unlocked before using split panes with an encrypted item"
+                    .to_string(),
+            ));
+        }
+        if let Some(active_id) = self.layout.draft.selected_item_id.as_deref()
+            && self.is_item_vault_locked(active_id)?
+        {
+            return Err(LinuxCoreError::VaultLocked(
+                "vault must be unlocked before using split panes with an encrypted item"
+                    .to_string(),
+            ));
+        }
+        if let Some(other_id) = self.layout.inactive_split_item_id()
+            && self.is_item_vault_locked(other_id)?
+        {
+            return Err(LinuxCoreError::VaultLocked(
+                "vault must be unlocked before switching or managing a split pane with an encrypted item"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn commit_dirty_draft_for_command(&mut self, actor: &str) -> Result<(), LinuxCoreError> {
+        if let Some(conflict) = self.layout.draft.conflict.clone() {
+            return Err(LinuxCoreError::Conflict(format!(
+                "unsaved draft has a revision conflict on item {} (base {:?}, incoming {})",
+                conflict.item_id, conflict.base_revision, conflict.incoming_revision
+            )));
+        }
+        match self.save_dirty_draft(actor)? {
+            SaveDraftOutcome::NoChanges | SaveDraftOutcome::Saved(_) => Ok(()),
+            SaveDraftOutcome::ConflictDetected { conflict } => {
+                Err(LinuxCoreError::Conflict(format!(
+                    "unsaved draft has a revision conflict on item {} (base {:?}, incoming {})",
+                    conflict.item_id, conflict.base_revision, conflict.incoming_revision
+                )))
+            }
+        }
+    }
+
+    fn reconcile_split_panes(&mut self) -> Result<(), LinuxCoreError> {
+        self.layout.sync_active_split_item();
+        if self.layout.split_orientation == SplitOrientation::None {
+            return Ok(());
+        }
+        let active_id = self.layout.draft.selected_item_id.clone();
+        let inactive_id = self.layout.inactive_split_item_id().map(str::to_string);
+
+        let active_invalid = match active_id.as_deref() {
+            Some(id) => !self.is_item_navigable(id)? || self.is_item_vault_locked(id)?,
+            None => false,
+        };
+        let inactive_invalid = match inactive_id.as_deref() {
+            Some(id) => !self.is_item_navigable(id)? || self.is_item_vault_locked(id)?,
+            None => false,
+        };
+
+        if active_invalid || inactive_invalid {
+            self.layout.close_other_split_panes();
+        }
+        Ok(())
+    }
+
+    pub fn toggle_pin_selected_item(&mut self) -> Result<bool, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        self.ensure_not_vault_rotating()?;
+        let Some(item_id) = self.layout.draft.selected_item_id.clone() else {
+            return Ok(false);
+        };
+        let Some(snapshot) = self.get_item_snapshot(&item_id)? else {
+            return Ok(false);
+        };
+        if snapshot.item.deleted_at.is_some() {
+            return Ok(false);
+        }
+        if self.layout.draft.locked
+            || snapshot.decryption_locked
+            || self.is_item_vault_locked(&item_id)?
+        {
+            return Err(LinuxCoreError::VaultLocked(
+                "vault must be unlocked before pinning or unpinning an E2EE or vault item"
+                    .to_string(),
+            ));
+        }
+        self.commit_dirty_draft_for_command("owner")?;
+        let Some(latest) = self.get_item_snapshot(&item_id)? else {
+            return Ok(false);
+        };
+        if latest.item.deleted_at.is_some() {
+            return Ok(false);
+        }
+        if latest.decryption_locked || self.is_item_vault_locked(&item_id)? {
+            return Err(LinuxCoreError::VaultLocked(
+                "vault must be unlocked before pinning or unpinning an E2EE or vault item"
+                    .to_string(),
+            ));
+        }
+        self.layout.draft.reconcile(Some(&latest));
+        let base_revision = self
+            .layout
+            .draft
+            .base_revision
+            .unwrap_or(latest.item.revision);
+        let updated = self.patch_item(
+            &item_id,
+            LinuxItemPatch {
+                base_revision,
+                pinned: Some(!latest.item.pinned),
+                ..Default::default()
+            },
+            "owner",
+        )?;
+        self.layout.draft.apply_detail(Some(&updated));
+        self.layout.sync_active_split_item();
+        Ok(true)
+    }
+
+    pub fn split_window(&mut self, orientation: SplitOrientation) -> Result<bool, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        self.ensure_not_vault_rotating()?;
+        self.ensure_split_panes_vault_unlocked()?;
+        self.commit_dirty_draft_for_command("owner")?;
+        self.reconcile_split_panes()?;
+        self.layout.open_split(orientation);
+        Ok(true)
+    }
+
+    pub fn delete_other_windows(&mut self) -> Result<bool, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        self.ensure_not_vault_rotating()?;
+        self.ensure_split_panes_vault_unlocked()?;
+        self.commit_dirty_draft_for_command("owner")?;
+        self.reconcile_split_panes()?;
+        Ok(self.layout.close_other_split_panes())
+    }
+
+    pub fn focus_other_window(&mut self, count: u32) -> Result<bool, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        self.ensure_not_vault_rotating()?;
+        self.ensure_split_panes_vault_unlocked()?;
+        self.commit_dirty_draft_for_command("owner")?;
+        self.reconcile_split_panes()?;
+        if self.layout.split_orientation == SplitOrientation::None {
+            return Ok(false);
+        }
+        let steps = (count.max(1) as usize) % 2;
+        if steps == 0 {
+            return Ok(true);
+        }
+        let prev_pane = self.layout.active_split_pane;
+        let next_pane = 1 - prev_pane;
+        let target_id = if next_pane == 0 {
+            self.layout.primary_item_id.clone()
+        } else {
+            self.layout.secondary_item_id.clone()
+        };
+        self.layout.active_split_pane = next_pane;
+        if let Err(err) = self.select_item_internal(target_id.as_deref(), "owner", false) {
+            self.layout.active_split_pane = prev_pane;
+            self.layout.sync_active_split_item();
+            return Err(err);
+        }
+        self.layout.sync_active_split_item();
+        Ok(true)
+    }
+
     pub fn dispatch_command(&mut self, command: CommandId) -> Result<bool, LinuxCoreError> {
         let inv = CommandInvocation::simple(command);
         self.dispatch_command_invocation(&inv)
@@ -5634,6 +5830,11 @@ impl LinuxWorkspaceState {
                 }
                 true
             }
+            CommandId::ItemPinToggle => self.toggle_pin_selected_item()?,
+            CommandId::EmacsSplitWindowBelow => self.split_window(SplitOrientation::Vertical)?,
+            CommandId::EmacsSplitWindowRight => self.split_window(SplitOrientation::Horizontal)?,
+            CommandId::EmacsDeleteOtherWindows => self.delete_other_windows()?,
+            CommandId::EmacsOtherWindow => self.focus_other_window(invocation.count)?,
             CommandId::ItemShare => {
                 self.open_share_sheet()?;
                 return Ok(true);

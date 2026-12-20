@@ -210,6 +210,15 @@ pub struct EditorMatchRange {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum SplitOrientation {
+    #[default]
+    None,
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FocusPane {
     Sidebar,
     List,
@@ -739,6 +748,10 @@ pub struct AdaptiveLayoutState {
     pub editor_presentation_mode: EditorPresentationMode,
     pub find_replace: EditorFindReplaceState,
     pub draft: DraftState,
+    pub split_orientation: SplitOrientation,
+    pub active_split_pane: usize,
+    pub primary_item_id: Option<String>,
+    pub secondary_item_id: Option<String>,
     open_tabs: Vec<String>,
     nav_back_stack: Vec<String>,
     nav_forward_stack: Vec<String>,
@@ -778,6 +791,10 @@ impl AdaptiveLayoutState {
             editor_presentation_mode: EditorPresentationMode::LivePreview,
             find_replace: EditorFindReplaceState::default(),
             draft: DraftState::default(),
+            split_orientation: SplitOrientation::None,
+            active_split_pane: 0,
+            primary_item_id: None,
+            secondary_item_id: None,
             open_tabs: Vec::new(),
             nav_back_stack: Vec::new(),
             nav_forward_stack: Vec::new(),
@@ -933,6 +950,77 @@ impl AdaptiveLayoutState {
         self.nav_back_stack.dedup();
         self.nav_forward_stack.retain(|id| id != item_id);
         self.nav_forward_stack.dedup();
+    }
+
+    pub fn is_split_open(&self) -> bool {
+        self.split_orientation != SplitOrientation::None
+    }
+
+    pub fn inactive_split_item_id(&self) -> Option<&str> {
+        if self.split_orientation == SplitOrientation::None {
+            None
+        } else if self.active_split_pane == 0 {
+            self.secondary_item_id.as_deref()
+        } else {
+            self.primary_item_id.as_deref()
+        }
+    }
+
+    pub fn sync_active_split_item(&mut self) {
+        if self.split_orientation == SplitOrientation::None {
+            self.active_split_pane = 0;
+            self.primary_item_id = self.draft.selected_item_id.clone();
+            self.secondary_item_id = None;
+        } else if self.active_split_pane == 0 {
+            self.primary_item_id = self.draft.selected_item_id.clone();
+        } else {
+            self.secondary_item_id = self.draft.selected_item_id.clone();
+        }
+    }
+
+    pub fn open_split(&mut self, orientation: SplitOrientation) {
+        if orientation == SplitOrientation::None {
+            let _ = self.close_other_split_panes();
+            return;
+        }
+        if self.split_orientation == SplitOrientation::None {
+            self.split_orientation = orientation;
+            self.active_split_pane = 0;
+            self.primary_item_id = self.draft.selected_item_id.clone();
+            self.secondary_item_id = self.draft.selected_item_id.clone();
+        } else {
+            self.split_orientation = orientation;
+            self.sync_active_split_item();
+        }
+    }
+
+    pub fn close_other_split_panes(&mut self) -> bool {
+        let was_open = self.split_orientation != SplitOrientation::None;
+        self.split_orientation = SplitOrientation::None;
+        self.active_split_pane = 0;
+        self.primary_item_id = self.draft.selected_item_id.clone();
+        self.secondary_item_id = None;
+        was_open
+    }
+
+    pub fn remove_item_from_split(&mut self, item_id: &str) {
+        if self.split_orientation == SplitOrientation::None {
+            if self.primary_item_id.as_deref() == Some(item_id) {
+                self.primary_item_id = None;
+            }
+            return;
+        }
+        let primary_hit = self.primary_item_id.as_deref() == Some(item_id);
+        let secondary_hit = self.secondary_item_id.as_deref() == Some(item_id);
+        if primary_hit || secondary_hit {
+            if self.draft.selected_item_id.as_deref() == Some(item_id) {
+                self.draft.select_none();
+            }
+            self.split_orientation = SplitOrientation::None;
+            self.active_split_pane = 0;
+            self.primary_item_id = self.draft.selected_item_id.clone();
+            self.secondary_item_id = None;
+        }
     }
 
     pub fn open_command_palette(&mut self) {

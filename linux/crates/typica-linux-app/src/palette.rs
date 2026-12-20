@@ -250,6 +250,27 @@ mod tests {
                 "emacs.kill_buffer",
                 CommandId::EmacsKillBuffer,
             ),
+            ("toggle pin", "item.pin_toggle", CommandId::ItemPinToggle),
+            (
+                "split below",
+                "emacs.split_window_below",
+                CommandId::EmacsSplitWindowBelow,
+            ),
+            (
+                "split right",
+                "emacs.split_window_right",
+                CommandId::EmacsSplitWindowRight,
+            ),
+            (
+                "delete other windows",
+                "emacs.delete_other_windows",
+                CommandId::EmacsDeleteOtherWindows,
+            ),
+            (
+                "other window",
+                "emacs.other_window",
+                CommandId::EmacsOtherWindow,
+            ),
         ];
         for (query, canonical_id, expected_cmd) in cases {
             let ranked = rank_palette_entries(query);

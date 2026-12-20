@@ -28,8 +28,8 @@ use typica_linux_core::{
     PasskeyRevokeTicket, PasswordChangeTicket, PendingRemoteKeymapOverrides, PublicShareRecord,
     RevokeAuthTokenResponse, RevokePasskeyResponse, RevokePublicShareResponse, SaveDraftOutcome,
     SearchMode, SecretKeyring, ShareCreateTicket, ShareExpiryPreset, ShareLoadTicket,
-    ShareRevokeTicket, SyncReport, SyncRunOutcome, TextBufferEdit, ThemeStudioDraft,
-    TokenCreateTicket, TokenExpiryPreset, TokenLoadTicket, TokenRevokeTicket,
+    ShareRevokeTicket, SplitOrientation, SyncReport, SyncRunOutcome, TextBufferEdit,
+    ThemeStudioDraft, TokenCreateTicket, TokenExpiryPreset, TokenLoadTicket, TokenRevokeTicket,
     VaultRotationExecution, VaultRotationOutcome, WorkspaceSearchHit,
 };
 use typica_model::{
@@ -176,6 +176,16 @@ struct AppContext {
     replace_one_btn: gtk4::Button,
     replace_all_btn: gtk4::Button,
     editor_split_paned: gtk4::Paned,
+    split_paned: gtk4::Paned,
+    active_pane_box: gtk4::Box,
+    active_pane_banner_row: gtk4::Box,
+    active_pane_badge: gtk4::Label,
+    secondary_pane_box: gtk4::Box,
+    secondary_pane_badge: gtk4::Label,
+    secondary_title_label: gtk4::Label,
+    secondary_preview_view: gtk4::TextView,
+    secondary_preview_buffer: gtk4::TextBuffer,
+    split_start_is_active: bool,
     markdown_preview_scroller: gtk4::ScrolledWindow,
     markdown_preview_view: gtk4::TextView,
     markdown_preview_buffer: gtk4::TextBuffer,
@@ -196,6 +206,7 @@ struct AppContext {
     item_tag_add_choices: RefCell<Vec<String>>,
     item_tag_add_btn: gtk4::Button,
     item_manage_tags_btn: gtk4::Button,
+    item_pin_btn: gtk4::Button,
     item_soft_delete_btn: gtk4::Button,
     trash_item_actions_box: gtk4::Box,
     trash_restore_btn: gtk4::Button,
@@ -218,6 +229,7 @@ struct AppContext {
     graph_btn: gtk4::Button,
     share_btn: gtk4::Button,
     export_btn: gtk4::Button,
+    pin_btn: gtk4::Button,
     watch_btn: gtk4::Button,
     active_graph_dialog: Option<KnowledgeGraphHandle>,
     active_config_dialog: Option<WorkspaceConfigDialogHandle>,
@@ -496,6 +508,97 @@ fn resolve_window_capture_command(
         return None;
     }
     typica_linux_core::resolve_tab_navigation_shortcut(keyval, mods)
+}
+
+fn format_pin_button_label(pinned: bool) -> &'static str {
+    if pinned { "Unpin" } else { "Pin" }
+}
+
+fn format_active_pane_header(active_pane: usize) -> &'static str {
+    if active_pane == 0 {
+        "Active · Pane 1"
+    } else {
+        "Active · Pane 2"
+    }
+}
+
+fn should_show_secondary_split_pane(app_locked: bool, orientation: SplitOrientation) -> bool {
+    !app_locked && orientation != SplitOrientation::None
+}
+
+fn split_pane_child_order_active_first(active_pane: usize) -> bool {
+    active_pane == 0
+}
+
+fn format_secondary_pane_header(
+    active_pane: usize,
+    title: Option<&str>,
+    decryption_locked: bool,
+    has_item: bool,
+) -> (&'static str, String) {
+    let badge = if active_pane == 0 { "Pane 2" } else { "Pane 1" };
+    let label = if !has_item {
+        "No Item Selected".to_string()
+    } else if decryption_locked {
+        "[Encrypted]".to_string()
+    } else {
+        let trimmed = title.unwrap_or("").trim();
+        if trimmed.is_empty() {
+            "Untitled".to_string()
+        } else {
+            truncate_snippet(trimmed, 32)
+        }
+    };
+    (badge, label)
+}
+
+fn format_secondary_pane_body(
+    detail: Option<&typica_linux_core::ItemViewDetail>,
+) -> (String, bool) {
+    let Some(d) = detail else {
+        return ("Select an item to view in this pane.".to_string(), false);
+    };
+    if d.decryption_locked {
+        return (
+            "Privacy Vault (e2ee_v1) is locked. Unlock the vault in Security settings to inspect this item."
+                .to_string(),
+            false,
+        );
+    }
+    match d.item.kind {
+        ItemKind::Markdown => (d.item.content_inline.clone().unwrap_or_default(), true),
+        ItemKind::Plaintext
+        | ItemKind::Html
+        | ItemKind::Json
+        | ItemKind::Jsonl
+        | ItemKind::Xml
+        | ItemKind::Link => {
+            if let Some(ref text) = d.item.content_inline {
+                (text.clone(), false)
+            } else {
+                (
+                    format!(
+                        "{} ({}) · {} bytes",
+                        d.item.kind, d.item.mime_type, d.item.byte_size
+                    ),
+                    false,
+                )
+            }
+        }
+        ItemKind::Image | ItemKind::Audio | ItemKind::Video | ItemKind::File => {
+            let mut body = format!(
+                "Kind: {}\nMIME: {}\nSize: {} bytes",
+                d.item.kind, d.item.mime_type, d.item.byte_size
+            );
+            if let Some(ref notes) = d.item.content_inline
+                && !notes.trim().is_empty()
+            {
+                body.push_str("\n\n");
+                body.push_str(notes);
+            }
+            (body, false)
+        }
+    }
 }
 
 impl WorkspaceConfigUiContext for AppContext {
@@ -930,7 +1033,14 @@ impl SecurityUiContext for AppContext {
             self.graph_btn.set_sensitive(false);
             self.share_btn.set_sensitive(false);
             self.export_btn.set_sensitive(false);
+            self.pin_btn.set_sensitive(false);
+            self.pin_btn.set_label("Pin");
+            self.item_pin_btn.set_sensitive(false);
             self.watch_btn.set_sensitive(false);
+            self.active_pane_banner_row.set_visible(false);
+            self.secondary_pane_box.set_visible(false);
+            self.secondary_title_label.set_text("");
+            self.secondary_preview_buffer.set_text("");
         }
         self.refresh_inspector();
         self.viewer_pane.load_item(None, "", None);
@@ -1527,6 +1637,7 @@ impl AppContext {
             graph_btn,
             share_btn,
             export_btn,
+            pin_btn,
             watch_btn,
             watch_in_flight,
             should_fetch_ai,
@@ -1595,6 +1706,7 @@ impl AppContext {
                 guard.graph_btn.clone(),
                 guard.share_btn.clone(),
                 guard.export_btn.clone(),
+                guard.pin_btn.clone(),
                 guard.watch_btn.clone(),
                 guard.watch_in_flight,
                 should_fetch_ai,
@@ -1618,6 +1730,10 @@ impl AppContext {
         graph_btn.set_sensitive(!app_locked);
         share_btn.set_sensitive(has_item && !in_trash);
         export_btn.set_sensitive(has_item && !in_trash);
+        pin_btn.set_label(format_pin_button_label(
+            detail.as_ref().is_some_and(|d| d.item.pinned),
+        ));
+        pin_btn.set_sensitive(has_item && !locked && !in_trash);
         watch_btn.set_sensitive(!app_locked && !watch_in_flight);
         if app_locked {
             markdown_preview_buffer.set_text("");
@@ -1630,15 +1746,164 @@ impl AppContext {
             replace_row.set_visible(false);
             drop(edit_guard);
             viewer_pane.load_item(None, "", None);
+            Self::sync_split_panes_ui(ctx);
             return;
         }
         drop(edit_guard);
         viewer_pane.load_item(detail.as_ref(), &content, cached_blob.as_deref());
         Self::sync_editor_presentation_ui(ctx);
         Self::sync_find_replace_ui(ctx, false, false);
+        Self::sync_split_panes_ui(ctx);
         if should_fetch_ai {
             Self::trigger_ai_status_refresh(ctx);
         }
+    }
+
+    fn sync_split_panes_ui(ctx: &Rc<RefCell<Self>>) {
+        let (
+            app_locked,
+            split_orientation,
+            active_split_pane,
+            inactive_detail,
+            active_theme,
+            layout_mode,
+            window_width,
+            split_start_is_active,
+            split_paned,
+            active_pane_box,
+            active_pane_banner_row,
+            active_pane_badge,
+            secondary_pane_box,
+            secondary_pane_badge,
+            secondary_title_label,
+            secondary_preview_view,
+            secondary_preview_buffer,
+            decorator,
+        ) = {
+            let guard = ctx.borrow();
+            let app_locked = guard.workspace.is_app_locked();
+            let split_orientation = guard.workspace.layout().split_orientation;
+            let active_split_pane = guard.workspace.layout().active_split_pane;
+            let inactive_detail = if !app_locked && split_orientation != SplitOrientation::None {
+                guard
+                    .workspace
+                    .layout()
+                    .inactive_split_item_id()
+                    .and_then(|id| guard.workspace.get_item_snapshot(id).ok().flatten())
+            } else {
+                None
+            };
+            let width = if guard.window.width() > 0 {
+                guard.window.width()
+            } else {
+                guard.window.default_width()
+            };
+            (
+                app_locked,
+                split_orientation,
+                active_split_pane,
+                inactive_detail,
+                guard.workspace.active_theme().clone(),
+                guard.workspace.layout().mode,
+                width,
+                guard.split_start_is_active,
+                guard.split_paned.clone(),
+                guard.active_pane_box.clone(),
+                guard.active_pane_banner_row.clone(),
+                guard.active_pane_badge.clone(),
+                guard.secondary_pane_box.clone(),
+                guard.secondary_pane_badge.clone(),
+                guard.secondary_title_label.clone(),
+                guard.secondary_preview_view.clone(),
+                guard.secondary_preview_buffer.clone(),
+                guard.decorator.clone(),
+            )
+        };
+
+        let show_split = should_show_secondary_split_pane(app_locked, split_orientation);
+        if !show_split {
+            active_pane_banner_row.set_visible(false);
+            secondary_pane_box.set_visible(false);
+            secondary_title_label.set_text("");
+            secondary_preview_buffer.set_text("");
+            if !split_start_is_active {
+                split_paned.set_start_child(None::<&gtk4::Widget>);
+                split_paned.set_end_child(None::<&gtk4::Widget>);
+                split_paned.set_start_child(Some(&active_pane_box));
+                split_paned.set_end_child(Some(&secondary_pane_box));
+                ctx.borrow_mut().split_start_is_active = true;
+            }
+            return;
+        }
+
+        split_paned.set_orientation(match split_orientation {
+            SplitOrientation::Vertical => gtk4::Orientation::Vertical,
+            SplitOrientation::Horizontal | SplitOrientation::None => gtk4::Orientation::Horizontal,
+        });
+
+        let want_active_first = split_pane_child_order_active_first(active_split_pane);
+        if want_active_first != split_start_is_active {
+            split_paned.set_start_child(None::<&gtk4::Widget>);
+            split_paned.set_end_child(None::<&gtk4::Widget>);
+            if want_active_first {
+                split_paned.set_start_child(Some(&active_pane_box));
+                split_paned.set_end_child(Some(&secondary_pane_box));
+            } else {
+                split_paned.set_start_child(Some(&secondary_pane_box));
+                split_paned.set_end_child(Some(&active_pane_box));
+            }
+            ctx.borrow_mut().split_start_is_active = want_active_first;
+        }
+
+        active_pane_badge.set_text(format_active_pane_header(active_split_pane));
+        active_pane_banner_row.set_visible(true);
+
+        let has_item = inactive_detail.is_some();
+        let locked = inactive_detail
+            .as_ref()
+            .is_some_and(|d| d.decryption_locked);
+        let title_opt = inactive_detail.as_ref().map(|d| d.item.title.as_str());
+        let (badge_text, title_text) =
+            format_secondary_pane_header(active_split_pane, title_opt, locked, has_item);
+        secondary_pane_badge.set_text(badge_text);
+        secondary_title_label.set_text(&title_text);
+
+        let (body_text, is_md) = format_secondary_pane_body(inactive_detail.as_ref());
+        secondary_preview_buffer.set_text(&body_text);
+        let pane_width = if split_orientation == SplitOrientation::Horizontal
+            && layout_mode != LayoutMode::Compact
+        {
+            (window_width / 2).max(260)
+        } else {
+            window_width
+        };
+        if is_md {
+            secondary_preview_view.remove_css_class("typica-mono-editor");
+            secondary_preview_view.add_css_class("typica-prose-editor");
+        } else {
+            secondary_preview_view.remove_css_class("typica-prose-editor");
+            secondary_preview_view.add_css_class("typica-mono-editor");
+        }
+        let dec = decorator.borrow();
+        dec.apply_typography_to_view(&secondary_preview_view, &active_theme, pane_width);
+        if is_md {
+            dec.decorate_preview(&secondary_preview_buffer, &active_theme);
+        }
+        secondary_pane_box.set_visible(true);
+    }
+
+    fn focus_active_split_editor(ctx: &Rc<RefCell<Self>>) {
+        let target: gtk4::Widget = {
+            let guard = ctx.borrow();
+            if guard.workspace.is_app_locked() {
+                return;
+            }
+            guard
+                .active_find_target()
+                .map(|(v, _, _)| v.upcast())
+                .unwrap_or_else(|| guard.editor_view.clone().upcast())
+        };
+        target.grab_focus();
     }
 
     fn sync_nav_and_tabs_ui(&self) {
@@ -2345,10 +2610,11 @@ impl AppContext {
                 .unwrap_or("None");
             let status_line = if in_trash { "Status: In Trash\n" } else { "" };
             let summary = format!(
-                "{status_line}ID: {}\nKind: {}\nRevision: {}\nFolder: {}\nTags: {}\nBacklinks: {}\nOutgoing: {}",
+                "{status_line}ID: {}\nKind: {}\nRevision: {}\nPinned: {}\nFolder: {}\nTags: {}\nBacklinks: {}\nOutgoing: {}",
                 detail.item.id,
                 detail.item.kind,
                 detail.item.revision,
+                if detail.item.pinned { "Yes" } else { "No" },
                 folder_name,
                 if tags.is_empty() {
                     "none".to_string()
@@ -2426,6 +2692,9 @@ impl AppContext {
             }
             *self.item_tag_add_choices.borrow_mut() = tag_names;
             self.item_manage_tags_btn.set_sensitive(true);
+            self.item_pin_btn
+                .set_label(format_pin_button_label(d.item.pinned));
+            self.item_pin_btn.set_sensitive(editable);
             self.item_soft_delete_btn.set_sensitive(true);
         } else {
             self.item_org_section_box.set_visible(false);
@@ -2612,6 +2881,11 @@ impl AppContext {
             self.workspace.active_theme(),
             editor_width,
         );
+        dec.apply_typography_to_view(
+            &self.secondary_preview_view,
+            self.workspace.active_theme(),
+            editor_width,
+        );
     }
 
     fn update_mode_badge(&self) {
@@ -2639,6 +2913,7 @@ impl AppContext {
         }
         Self::sync_editor_presentation_ui(ctx);
         Self::sync_find_replace_ui(ctx, false, false);
+        Self::sync_split_panes_ui(ctx);
     }
 
     fn open_theme_studio(ctx: &Rc<RefCell<Self>>) {
@@ -4055,8 +4330,97 @@ impl AppContext {
                     guard.refresh_item_list(None);
                     guard.refresh_inspector();
                 }
+                Self::sync_split_panes_ui(ctx);
                 if ctx.borrow().should_rerun_active_search() {
                     Self::trigger_search(ctx);
+                }
+                true
+            }
+            CommandId::ItemPinToggle => {
+                let res = {
+                    let mut guard = ctx.borrow_mut();
+                    let res = guard.workspace.dispatch_command_invocation(inv);
+                    let pinned = guard
+                        .workspace
+                        .layout()
+                        .draft
+                        .selected_item_id
+                        .as_deref()
+                        .and_then(|id| guard.workspace.get_item_snapshot(id).ok().flatten())
+                        .is_some_and(|d| d.item.pinned);
+                    match &res {
+                        Ok(true) => {
+                            guard.set_info_status(if pinned {
+                                "Pinned item."
+                            } else {
+                                "Unpinned item."
+                            });
+                            guard.refresh_item_list(None);
+                            guard.refresh_inspector();
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            guard.set_error_status(&format!("Toggle pin failed: {err}"));
+                            guard.refresh_inspector();
+                        }
+                    }
+                    res
+                };
+                if matches!(res, Ok(true)) {
+                    if ctx.borrow().should_rerun_active_search() {
+                        Self::trigger_search(ctx);
+                    }
+                    Self::sync_editor_from_draft(ctx);
+                }
+                true
+            }
+            CommandId::EmacsSplitWindowBelow
+            | CommandId::EmacsSplitWindowRight
+            | CommandId::EmacsDeleteOtherWindows
+            | CommandId::EmacsOtherWindow => {
+                let (res, active_changed, pane_changed) = {
+                    let mut guard = ctx.borrow_mut();
+                    let prev_selected_id = guard.workspace.layout().draft.selected_item_id.clone();
+                    let prev_active_pane = guard.workspace.layout().active_split_pane;
+                    let res = guard.workspace.dispatch_command_invocation(inv);
+                    let next_selected_id = guard.workspace.layout().draft.selected_item_id.clone();
+                    let next_active_pane = guard.workspace.layout().active_split_pane;
+                    let active_changed = should_sync_editor_after_tab_change(
+                        prev_selected_id.as_deref(),
+                        next_selected_id.as_deref(),
+                    );
+                    let pane_changed = prev_active_pane != next_active_pane;
+                    match &res {
+                        Ok(_) => {
+                            guard.clear_status();
+                            if active_changed {
+                                guard.refresh_item_list(None);
+                            }
+                        }
+                        Err(err) => {
+                            guard.set_error_status(&format!("Split pane command failed: {err}"));
+                            guard.refresh_inspector();
+                        }
+                    }
+                    (res, active_changed, pane_changed)
+                };
+                if matches!(res, Ok(true)) {
+                    if active_changed {
+                        if ctx.borrow().should_rerun_active_search() {
+                            Self::trigger_search(ctx);
+                        }
+                        Self::sync_editor_from_draft(ctx);
+                    } else {
+                        Self::sync_split_panes_ui(ctx);
+                    }
+                    if pane_changed
+                        || matches!(
+                            inv.command,
+                            CommandId::EmacsOtherWindow | CommandId::EmacsDeleteOtherWindows
+                        )
+                    {
+                        Self::focus_active_split_editor(ctx);
+                    }
                 }
                 true
             }
@@ -4697,6 +5061,7 @@ pub fn build_application() -> adw::Application {
         let watch_btn = gtk4::Button::with_label("Watch");
         let share_btn = gtk4::Button::with_label("Share");
         let export_btn = gtk4::Button::with_label("Export");
+        let pin_btn = gtk4::Button::with_label("Pin");
         let save_btn = gtk4::Button::with_label("Save");
         let inspector_btn = gtk4::Button::with_label("Inspector");
         let mode_badge = gtk4::Label::new(Some("DEFAULT"));
@@ -4710,6 +5075,7 @@ pub fn build_application() -> adw::Application {
         detail_header.pack_start(&security_badge);
         detail_header.pack_end(&inspector_btn);
         detail_header.pack_end(&save_btn);
+        detail_header.pack_end(&pin_btn);
         detail_header.pack_end(&export_btn);
         detail_header.pack_end(&share_btn);
         detail_header.pack_end(&graph_btn);
@@ -4904,6 +5270,81 @@ pub fn build_application() -> adw::Application {
             }
         });
 
+        let active_pane_badge = gtk4::Label::new(Some("Active · Pane 1"));
+        active_pane_badge.add_css_class("typica-vim-badge");
+        let active_pane_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        active_pane_spacer.set_hexpand(true);
+        let active_pane_switch_btn = gtk4::Button::with_label("Other Pane");
+        active_pane_switch_btn.add_css_class("flat");
+        let active_pane_close_others_btn = gtk4::Button::with_label("Single Pane");
+        active_pane_close_others_btn.add_css_class("flat");
+        let active_pane_banner_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        active_pane_banner_row.append(&active_pane_badge);
+        active_pane_banner_row.append(&active_pane_spacer);
+        active_pane_banner_row.append(&active_pane_switch_btn);
+        active_pane_banner_row.append(&active_pane_close_others_btn);
+        active_pane_banner_row.set_visible(false);
+
+        let active_pane_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        active_pane_box.set_vexpand(true);
+        active_pane_box.set_hexpand(true);
+        active_pane_box.append(&active_pane_banner_row);
+        active_pane_box.append(&title_row);
+        active_pane_box.append(&format_bar_box);
+        active_pane_box.append(&find_bar_box);
+        active_pane_box.append(viewer_pane.widget());
+
+        let secondary_pane_badge = gtk4::Label::new(Some("Pane 2"));
+        secondary_pane_badge.add_css_class("typica-vim-badge");
+        secondary_pane_badge.add_css_class("dim-label");
+        let secondary_title_label = gtk4::Label::new(None);
+        secondary_title_label.set_halign(gtk4::Align::Start);
+        secondary_title_label.set_hexpand(true);
+        secondary_title_label.add_css_class("heading");
+        let secondary_focus_btn = gtk4::Button::with_label("Focus");
+        secondary_focus_btn.add_css_class("flat");
+        let secondary_close_btn = gtk4::Button::with_label("×");
+        secondary_close_btn.add_css_class("flat");
+        secondary_close_btn.set_tooltip_text(Some("Close Other Window (C-x 1)"));
+        let secondary_header_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        secondary_header_row.append(&secondary_pane_badge);
+        secondary_header_row.append(&secondary_title_label);
+        secondary_header_row.append(&secondary_focus_btn);
+        secondary_header_row.append(&secondary_close_btn);
+
+        let secondary_preview_view = gtk4::TextView::new();
+        secondary_preview_view.set_editable(false);
+        secondary_preview_view.set_cursor_visible(false);
+        secondary_preview_view.set_wrap_mode(gtk4::WrapMode::WordChar);
+        secondary_preview_view.set_top_margin(12);
+        secondary_preview_view.set_bottom_margin(12);
+        secondary_preview_view.set_left_margin(16);
+        secondary_preview_view.set_right_margin(16);
+        secondary_preview_view.add_css_class("typica-prose-editor");
+        let secondary_preview_buffer = secondary_preview_view.buffer();
+        let secondary_preview_scroller = gtk4::ScrolledWindow::builder()
+            .vexpand(true)
+            .hexpand(true)
+            .child(&secondary_preview_view)
+            .build();
+        let secondary_pane_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        secondary_pane_box.set_vexpand(true);
+        secondary_pane_box.set_hexpand(true);
+        secondary_pane_box.set_focusable(true);
+        secondary_pane_box.append(&secondary_header_row);
+        secondary_pane_box.append(&secondary_preview_scroller);
+        secondary_pane_box.set_visible(false);
+
+        let split_paned = gtk4::Paned::new(gtk4::Orientation::Horizontal);
+        split_paned.set_vexpand(true);
+        split_paned.set_hexpand(true);
+        split_paned.set_start_child(Some(&active_pane_box));
+        split_paned.set_end_child(Some(&secondary_pane_box));
+        split_paned.set_resize_start_child(true);
+        split_paned.set_resize_end_child(true);
+        split_paned.set_shrink_start_child(false);
+        split_paned.set_shrink_end_child(false);
+
         let editor_column = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         editor_column.add_css_class("typica-editor-surface");
         editor_column.set_margin_top(8);
@@ -4913,10 +5354,7 @@ pub fn build_application() -> adw::Application {
         editor_column.append(&status_label);
         editor_column.append(&keymap_approval_banner_box);
         editor_column.append(&nav_tabs_row);
-        editor_column.append(&title_row);
-        editor_column.append(&format_bar_box);
-        editor_column.append(&find_bar_box);
-        editor_column.append(viewer_pane.widget());
+        editor_column.append(&split_paned);
 
         let inspector_meta_label = gtk4::Label::new(Some("No item selected"));
         inspector_meta_label.set_halign(gtk4::Align::Start);
@@ -4945,10 +5383,12 @@ pub fn build_application() -> adw::Application {
         item_tag_add_row.append(&item_tag_add_dropdown);
         item_tag_add_row.append(&item_tag_add_btn);
         let item_manage_tags_btn = gtk4::Button::with_label("Manage Tags...");
+        let item_pin_btn = gtk4::Button::with_label("Pin");
         let item_soft_delete_btn = gtk4::Button::with_label("Move to Trash");
         item_soft_delete_btn.add_css_class("destructive-action");
         let item_org_footer_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         item_org_footer_row.append(&item_manage_tags_btn);
+        item_org_footer_row.append(&item_pin_btn);
         item_org_footer_row.append(&item_soft_delete_btn);
         let item_org_section_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         item_org_section_box.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
@@ -5133,6 +5573,16 @@ pub fn build_application() -> adw::Application {
             replace_one_btn: replace_one_btn.clone(),
             replace_all_btn: replace_all_btn.clone(),
             editor_split_paned: editor_split_paned.clone(),
+            split_paned: split_paned.clone(),
+            active_pane_box: active_pane_box.clone(),
+            active_pane_banner_row: active_pane_banner_row.clone(),
+            active_pane_badge: active_pane_badge.clone(),
+            secondary_pane_box: secondary_pane_box.clone(),
+            secondary_pane_badge: secondary_pane_badge.clone(),
+            secondary_title_label: secondary_title_label.clone(),
+            secondary_preview_view: secondary_preview_view.clone(),
+            secondary_preview_buffer: secondary_preview_buffer.clone(),
+            split_start_is_active: true,
             markdown_preview_scroller: markdown_preview_scroller.clone(),
             markdown_preview_view: markdown_preview_view.clone(),
             markdown_preview_buffer: markdown_preview_buffer.clone(),
@@ -5153,6 +5603,7 @@ pub fn build_application() -> adw::Application {
             item_tag_add_choices: RefCell::new(Vec::new()),
             item_tag_add_btn: item_tag_add_btn.clone(),
             item_manage_tags_btn: item_manage_tags_btn.clone(),
+            item_pin_btn: item_pin_btn.clone(),
             item_soft_delete_btn: item_soft_delete_btn.clone(),
             trash_item_actions_box,
             trash_restore_btn: trash_restore_btn.clone(),
@@ -5175,6 +5626,7 @@ pub fn build_application() -> adw::Application {
             graph_btn: graph_btn.clone(),
             share_btn: share_btn.clone(),
             export_btn: export_btn.clone(),
+            pin_btn: pin_btn.clone(),
             watch_btn: watch_btn.clone(),
             active_graph_dialog: None,
             active_config_dialog: None,
@@ -6299,6 +6751,44 @@ pub fn build_application() -> adw::Application {
         }
         {
             let ctx_ref = ctx.clone();
+            pin_btn.connect_clicked(move |_| {
+                AppContext::dispatch_command(&ctx_ref, CommandId::ItemPinToggle);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            active_pane_switch_btn.connect_clicked(move |_| {
+                AppContext::dispatch_command(&ctx_ref, CommandId::EmacsOtherWindow);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            active_pane_close_others_btn.connect_clicked(move |_| {
+                AppContext::dispatch_command(&ctx_ref, CommandId::EmacsDeleteOtherWindows);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            secondary_focus_btn.connect_clicked(move |_| {
+                AppContext::dispatch_command(&ctx_ref, CommandId::EmacsOtherWindow);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            secondary_close_btn.connect_clicked(move |_| {
+                AppContext::dispatch_command(&ctx_ref, CommandId::EmacsDeleteOtherWindows);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            let click = gtk4::GestureClick::new();
+            click.connect_pressed(move |_, _, _, _| {
+                AppContext::dispatch_command(&ctx_ref, CommandId::EmacsOtherWindow);
+            });
+            secondary_preview_view.add_controller(click);
+        }
+        {
+            let ctx_ref = ctx.clone();
             share_btn.connect_clicked(move |_| {
                 AppContext::dispatch_command(&ctx_ref, CommandId::ItemShare);
             });
@@ -6394,6 +6884,12 @@ pub fn build_application() -> adw::Application {
             let ctx_ref = ctx.clone();
             item_manage_tags_btn.connect_clicked(move |_| {
                 AppContext::open_tag_manager_dialog(&ctx_ref);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            item_pin_btn.connect_clicked(move |_| {
+                AppContext::dispatch_command(&ctx_ref, CommandId::ItemPinToggle);
             });
         }
         {
@@ -6950,6 +7446,53 @@ mod tests {
         assert_eq!(
             resolve_window_capture_command(false, false, 0x006b, ctrl),
             None
+        );
+    }
+
+    #[test]
+    fn pin_and_split_pane_ui_helpers_format_and_enforce_guards() {
+        assert_eq!(format_pin_button_label(false), "Pin");
+        assert_eq!(format_pin_button_label(true), "Unpin");
+
+        assert_eq!(format_active_pane_header(0), "Active · Pane 1");
+        assert_eq!(format_active_pane_header(1), "Active · Pane 2");
+
+        assert!(!should_show_secondary_split_pane(
+            true,
+            SplitOrientation::Horizontal
+        ));
+        assert!(!should_show_secondary_split_pane(
+            false,
+            SplitOrientation::None
+        ));
+        assert!(should_show_secondary_split_pane(
+            false,
+            SplitOrientation::Horizontal
+        ));
+        assert!(should_show_secondary_split_pane(
+            false,
+            SplitOrientation::Vertical
+        ));
+
+        assert!(split_pane_child_order_active_first(0));
+        assert!(!split_pane_child_order_active_first(1));
+
+        assert_eq!(
+            format_secondary_pane_header(0, Some("Alpha"), false, true),
+            ("Pane 2", "Alpha".to_string())
+        );
+        assert_eq!(
+            format_secondary_pane_header(1, Some("Secret"), true, true),
+            ("Pane 1", "[Encrypted]".to_string())
+        );
+        assert_eq!(
+            format_secondary_pane_header(0, None, false, false),
+            ("Pane 2", "No Item Selected".to_string())
+        );
+
+        assert_eq!(
+            format_secondary_pane_body(None),
+            ("Select an item to view in this pane.".to_string(), false)
         );
     }
 }
