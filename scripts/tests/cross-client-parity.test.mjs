@@ -394,6 +394,14 @@ const UI_ONLY_APP_COMMANDS = new Set([
   "app.lock_workspace",
 ]);
 
+function commandIdToRustVariant(cmdId) {
+  return cmdId
+    .split(".")
+    .flatMap((seg) => seg.split("_"))
+    .map((p) => p[0].toUpperCase() + p.slice(1))
+    .join("");
+}
+
 export function verifyKeymapParity(inputs) {
   const schema = inputs.keymapSchema;
   const expectedCommandIds = new Set(schema.$defs.commandId.enum);
@@ -477,6 +485,7 @@ export function verifyKeymapParity(inputs) {
   const sharedWorkspaceCommands = [
     "nav.command_palette",
     "nav.quick_open",
+    "nav.search",
     "nav.toggle_sidebar",
     "nav.toggle_inspector",
     "app.settings",
@@ -496,11 +505,7 @@ export function verifyKeymapParity(inputs) {
       inputs.androidWorkspaceState.includes(`"${cmdId}"`),
       `android TypicaWorkspaceState missing shared command ${cmdId}`
     );
-    const rustVariant = cmdId
-      .split(".")
-      .flatMap((seg) => seg.split("_"))
-      .map((p) => p[0].toUpperCase() + p.slice(1))
-      .join("");
+    const rustVariant = commandIdToRustVariant(cmdId);
     assert.ok(
       inputs.linuxApp.includes(`CommandId::${rustVariant}`),
       `linux app.rs missing shared command CommandId::${rustVariant}`
@@ -508,6 +513,46 @@ export function verifyKeymapParity(inputs) {
     assert.ok(
       inputs.windowsDispatcher.includes(`"${cmdId}"`),
       `windows WorkspaceCommandDispatcher missing shared command ${cmdId}`
+    );
+  }
+
+  assert.ok(
+    inputs.linuxApp.includes("CommandId::NavSearch =>"),
+    "linux typica-linux-app must handle CommandId::NavSearch"
+  );
+  assert.ok(
+    inputs.linuxWorkspace.includes("CommandId::NavSearch =>"),
+    "linux typica-linux-core must handle CommandId::NavSearch"
+  );
+
+  const directVimCommands = [
+    "vim.move_line_number",
+    "vim.delete_line",
+    "vim.delete_to_line_end",
+    "vim.change_line",
+    "vim.change_to_line_end",
+    "vim.yank_line",
+    "vim.indent_line",
+    "vim.outdent_line",
+  ];
+  for (const cmdId of directVimCommands) {
+    assert.ok(expectedCommandIds.has(cmdId), `direct Vim command ${cmdId} must be in schema`);
+    assert.ok(
+      inputs.appleEditingCommands.includes(`"${cmdId}"`),
+      `apple TypicaEditingCommands.swift missing direct Vim command ${cmdId}`
+    );
+    assert.ok(
+      inputs.androidImeEditor.includes(`"${cmdId}"`),
+      `android TypicaMarkdownImeEditor.kt missing direct Vim command ${cmdId}`
+    );
+    const rustVariant = commandIdToRustVariant(cmdId);
+    assert.ok(
+      inputs.linuxVimEditor.includes(`CommandId::${rustVariant}`),
+      `linux vim_editor.rs missing direct Vim command CommandId::${rustVariant}`
+    );
+    assert.ok(
+      inputs.windowsEditingCommands.includes(`"${cmdId}"`),
+      `windows TypicaEditingCommands.cs missing direct Vim command ${cmdId}`
     );
   }
 
@@ -779,6 +824,7 @@ function loadActualRepoInputs() {
     appleBridge: readRepoFile("apple/Sources/TypicaCore/TypicaWorkspaceBridge.swift"),
     appleThemeStudio: readRepoFile("apple/Sources/TypicaSettings/ThemeStudioModel.swift"),
     appleDispatcher: readRepoFile("apple/Sources/TypicaUI/WorkspaceCommandDispatcher.swift"),
+    appleEditingCommands: readRepoFile("apple/Sources/TypicaEditor/TypicaEditingCommands.swift"),
     appleAuthClient: readRepoFile("apple/Sources/TypicaAuth/TypicaAuthAPIClient.swift"),
     appleAppEnvironment: readRepoFile("apple/Sources/TypicaCore/AppEnvironment.swift"),
     appleShareCoordinator: readRepoFile("apple/Sources/TypicaShareExtension/ShareIngestionCoordinator.swift"),
@@ -786,6 +832,7 @@ function loadActualRepoInputs() {
     androidThemeStudio: readRepoFile("android/app/src/main/kotlin/io/damao/typica/settings/ThemeStudioModel.kt"),
     androidThemeCompose: readRepoFile("android/app/src/main/kotlin/io/damao/typica/ui/theme/TypicaTheme.kt"),
     androidWorkspaceState: readRepoFile("android/app/src/main/kotlin/io/damao/typica/state/TypicaWorkspaceState.kt"),
+    androidImeEditor: readRepoFile("android/app/src/main/kotlin/io/damao/typica/ui/editor/TypicaMarkdownImeEditor.kt"),
     androidAuthClient: readRepoFile("android/app/src/main/kotlin/io/damao/typica/auth/TypicaAuthApiClient.kt"),
     androidEndpointValidator: readRepoFile("android/app/src/main/kotlin/io/damao/typica/share/EndpointValidator.kt"),
     androidShareCoordinator: readRepoFile("android/app/src/main/kotlin/io/damao/typica/share/ShareBlobUploadCoordinator.kt"),
@@ -793,6 +840,7 @@ function loadActualRepoInputs() {
     linuxApp: readRepoFile("linux/crates/typica-linux-app/src/app.rs"),
     linuxAuth: readRepoFile("linux/crates/typica-linux-core/src/auth.rs"),
     linuxWorkspace: readRepoFile("linux/crates/typica-linux-core/src/workspace.rs"),
+    linuxVimEditor: readRepoFile("linux/crates/typica-linux-core/src/vim_editor.rs"),
     windowsThemeMetadata: readRepoFile("windows/src/Typica.Core/Theme/ThemeSchemaMetadata.cs"),
     windowsThemeModels: readRepoFile("windows/src/Typica.Core/Theme/ThemeStudioModels.cs"),
     windowsThemeService: readRepoFile("windows/src/Typica.Core/Theme/ThemeStudioService.cs"),
@@ -882,6 +930,97 @@ test("parity verifiers fail when intentional mismatches are introduced", () => {
       windowsDispatcher: base.windowsDispatcher.replace('case "nav.toggle_inspector":', 'case "nav.back":'),
     });
   }, /nav\.toggle_inspector/);
+
+  assert.throws(() => {
+    verifyKeymapParity({
+      ...base,
+      appleDispatcher: base.appleDispatcher.replace('"nav.search"', '"nav.back"'),
+    });
+  }, /nav\.search/);
+
+  assert.throws(() => {
+    verifyKeymapParity({
+      ...base,
+      androidWorkspaceState: base.androidWorkspaceState.replace('"nav.search"', '"nav.back"'),
+    });
+  }, /nav\.search/);
+
+  assert.throws(() => {
+    verifyKeymapParity({
+      ...base,
+      linuxApp: base.linuxApp.replace("CommandId::NavSearch =>", "CommandId::NavBack =>"),
+    });
+  }, /NavSearch/);
+
+  assert.throws(() => {
+    verifyKeymapParity({
+      ...base,
+      linuxWorkspace: base.linuxWorkspace.replace("CommandId::NavSearch", "CommandId::NavBack"),
+    });
+  }, /NavSearch/);
+
+  assert.throws(() => {
+    verifyKeymapParity({
+      ...base,
+      windowsDispatcher: base.windowsDispatcher.replace('case "nav.search":', 'case "nav.back":'),
+    });
+  }, /nav\.search/);
+
+  assert.throws(() => {
+    verifyKeymapParity({
+      ...base,
+      appleEditingCommands: base.appleEditingCommands.replace('"vim.move_line_number"', '"vim.move_doc_end"'),
+    });
+  }, /vim\.move_line_number/);
+
+  assert.throws(() => {
+    verifyKeymapParity({
+      ...base,
+      appleEditingCommands: base.appleEditingCommands.replace('"vim.change_line"', '"vim.delete_line"'),
+    });
+  }, /vim\.change_line/);
+
+  assert.throws(() => {
+    verifyKeymapParity({
+      ...base,
+      androidImeEditor: base.androidImeEditor.replace('"vim.move_line_number"', '"vim.move_doc_end"'),
+    });
+  }, /vim\.move_line_number/);
+
+  assert.throws(() => {
+    verifyKeymapParity({
+      ...base,
+      androidImeEditor: base.androidImeEditor.replaceAll('"vim.delete_to_line_end"', '"vim.delete_line"'),
+    });
+  }, /vim\.delete_to_line_end/);
+
+  assert.throws(() => {
+    verifyKeymapParity({
+      ...base,
+      linuxVimEditor: base.linuxVimEditor.replace("CommandId::VimMoveLineNumber", "CommandId::VimMoveDocEnd"),
+    });
+  }, /VimMoveLineNumber/);
+
+  assert.throws(() => {
+    verifyKeymapParity({
+      ...base,
+      linuxVimEditor: base.linuxVimEditor.replace("CommandId::VimIndentLine", "CommandId::VimYankLine"),
+    });
+  }, /VimIndentLine/);
+
+  assert.throws(() => {
+    verifyKeymapParity({
+      ...base,
+      windowsEditingCommands: base.windowsEditingCommands.replace('"vim.move_line_number"', '"vim.move_doc_end"'),
+    });
+  }, /vim\.move_line_number/);
+
+  assert.throws(() => {
+    verifyKeymapParity({
+      ...base,
+      windowsEditingCommands: base.windowsEditingCommands.replace('"vim.outdent_line"', '"vim.indent_line"'),
+    });
+  }, /vim\.outdent_line/);
 
   assert.throws(() => {
     verifyOpenApiParity({
