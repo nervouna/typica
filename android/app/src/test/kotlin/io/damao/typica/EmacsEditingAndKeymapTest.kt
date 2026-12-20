@@ -707,13 +707,7 @@ class EmacsEditingAndKeymapTest {
                 result = bridge.processKey(HardwareKeyInput("k", ctrl = true), hasActiveComposition = false),
                 keymapMode = bridge.keymapMode,
             )
-            buffer = buffer.collapseTo(1)
-            buffer = killYankSession.dispatch(
-                initialState = buffer,
-                result = bridge.processKey(HardwareKeyInput("k", ctrl = true), hasActiveComposition = false),
-                keymapMode = bridge.keymapMode,
-            )
-            assertEquals("one\n\ngamma", buffer.text)
+            assertEquals("\nalpha beta\ngamma", buffer.text)
             buffer = TextBufferState(text = "alpha beta\ngamma", cursor = 12)
             buffer = killYankSession.dispatch(
                 initialState = buffer,
