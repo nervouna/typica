@@ -1811,4 +1811,86 @@ final class TypicaEditorTests: XCTestCase {
         XCTAssertEqual(selectionCallbacks, 0)
         #endif
     }
+
+    func testVimSearchCountsAndEmacsFindFileForwardToWorkspaceCommands() throws {
+        var workspaceCommands: [String] = []
+        let vimCoordinator = TypicaKeymapCoordinator(mode: .vim)
+        let target = TestableTextBuffer(text: "alpha mid alpha tail alpha")
+        let executor = TypicaCommandExecutor(onWorkspaceCommand: { workspaceCommands.append($0) })
+
+        let forwardRes = try executor.handleKey(
+            HardwareKeyInput(key: "/"),
+            hasMarkedText: false,
+            coordinator: vimCoordinator,
+            target: target
+        )
+        XCTAssertEqual(forwardRes.invocations.first?.commandId, "vim.search_forward")
+
+        let backwardRes = try executor.handleKey(
+            HardwareKeyInput(key: "?"),
+            hasMarkedText: false,
+            coordinator: vimCoordinator,
+            target: target
+        )
+        XCTAssertEqual(backwardRes.invocations.first?.commandId, "vim.search_backward")
+
+        _ = try executor.handleKey(
+            HardwareKeyInput(key: "3"),
+            hasMarkedText: false,
+            coordinator: vimCoordinator,
+            target: target
+        )
+        let nextCountRes = try executor.handleKey(
+            HardwareKeyInput(key: "n"),
+            hasMarkedText: false,
+            coordinator: vimCoordinator,
+            target: target
+        )
+        XCTAssertEqual(nextCountRes.invocations.first?.commandId, "vim.search_next")
+        XCTAssertEqual(nextCountRes.invocations.first?.count, 3)
+
+        _ = try executor.handleKey(
+            HardwareKeyInput(key: "2"),
+            hasMarkedText: false,
+            coordinator: vimCoordinator,
+            target: target
+        )
+        let prevCountRes = try executor.handleKey(
+            HardwareKeyInput(key: "N"),
+            hasMarkedText: false,
+            coordinator: vimCoordinator,
+            target: target
+        )
+        XCTAssertEqual(prevCountRes.invocations.first?.commandId, "vim.search_prev")
+        XCTAssertEqual(prevCountRes.invocations.first?.count, 2)
+
+        let emacsCoordinator = TypicaKeymapCoordinator(mode: .emacs)
+        _ = try executor.handleKey(
+            HardwareKeyInput(key: "x", ctrl: true),
+            hasMarkedText: false,
+            coordinator: emacsCoordinator,
+            target: target
+        )
+        let findFileRes = try executor.handleKey(
+            HardwareKeyInput(key: "f", ctrl: true),
+            hasMarkedText: false,
+            coordinator: emacsCoordinator,
+            target: target
+        )
+        XCTAssertEqual(findFileRes.invocations.first?.commandId, "emacs.find_file")
+
+        XCTAssertEqual(
+            workspaceCommands,
+            [
+                "vim.search_forward",
+                "vim.search_backward",
+                "vim.search_next",
+                "vim.search_next",
+                "vim.search_next",
+                "vim.search_prev",
+                "vim.search_prev",
+                "emacs.find_file",
+            ]
+        )
+    }
 }

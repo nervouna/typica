@@ -1363,4 +1363,297 @@ final class WorkspaceCommandEditorWiringTests: XCTestCase {
         window.close()
         #endif
     }
+
+    func testVimSearchForwardBackwardNextPrevDirectionCountsAndFallbacks() throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        XCTAssertEqual(ctx.layout.vimSearchDirection, .forward)
+
+        ctx.layout.openCommandPalette()
+        ctx.dispatcher.execute(commandId: "vim.search_forward")
+        XCTAssertEqual(ctx.layout.vimSearchDirection, .forward)
+        XCTAssertFalse(ctx.layout.isEditorFindPresented)
+        XCTAssertTrue(ctx.layout.isSearchFocused)
+        XCTAssertFalse(ctx.layout.isCommandPalettePresented)
+
+        ctx.layout.isSearchFocused = false
+        ctx.dispatcher.execute(commandId: "vim.search_backward")
+        XCTAssertEqual(ctx.layout.vimSearchDirection, .backward)
+        XCTAssertFalse(ctx.layout.isEditorFindPresented)
+        XCTAssertTrue(ctx.layout.isSearchFocused)
+
+        ctx.layout.isSearchFocused = false
+        ctx.dispatcher.execute(commandId: "vim.search_next")
+        XCTAssertFalse(ctx.layout.isEditorFindPresented)
+        XCTAssertFalse(ctx.layout.isSearchFocused)
+
+        let imageItem = try ctx.store.createItem(title: "Photo", content: "", kind: .image)
+        XCTAssertTrue(ctx.dispatcher.selectItem(imageItem.item.id))
+        ctx.layout.isSearchFocused = false
+        ctx.dispatcher.execute(commandId: "vim.search_forward")
+        XCTAssertEqual(ctx.layout.vimSearchDirection, .forward)
+        XCTAssertFalse(ctx.layout.isEditorFindPresented)
+        XCTAssertTrue(ctx.layout.isSearchFocused)
+
+        ctx.layout.isSearchFocused = false
+        ctx.dispatcher.execute(commandId: "vim.search_prev")
+        XCTAssertFalse(ctx.layout.isEditorFindPresented)
+        XCTAssertFalse(ctx.layout.isSearchFocused)
+
+        let note = try ctx.store.createItem(
+            title: "Vim Search Note",
+            content: "alpha mid alpha tail alpha",
+            kind: .markdown
+        )
+        XCTAssertTrue(ctx.dispatcher.selectItem(note.item.id))
+        ctx.layout.isEditorFocused = true
+
+        let tokenBeforeOpen = ctx.layout.editorFindFocusToken
+        ctx.dispatcher.execute(commandId: "vim.search_next")
+        XCTAssertTrue(ctx.layout.isEditorFindPresented)
+        XCTAssertFalse(ctx.layout.isEditorReplacePresented)
+        XCTAssertFalse(ctx.layout.isEditorFocused)
+        XCTAssertGreaterThan(ctx.layout.editorFindFocusToken, tokenBeforeOpen)
+
+        ctx.layout.closeEditorFind()
+        ctx.layout.isEditorFocused = true
+        let tokenBeforePrevOpen = ctx.layout.editorFindFocusToken
+        ctx.dispatcher.execute(commandId: "vim.search_prev")
+        XCTAssertTrue(ctx.layout.isEditorFindPresented)
+        XCTAssertGreaterThan(ctx.layout.editorFindFocusToken, tokenBeforePrevOpen)
+
+        let tokenBeforeSlash = ctx.layout.editorFindFocusToken
+        ctx.layout.openCommandPalette()
+        ctx.dispatcher.execute(commandId: "vim.search_forward")
+        XCTAssertEqual(ctx.layout.vimSearchDirection, .forward)
+        XCTAssertTrue(ctx.layout.isEditorFindPresented)
+        XCTAssertFalse(ctx.layout.isEditorReplacePresented)
+        XCTAssertFalse(ctx.layout.isSearchFocused)
+        XCTAssertFalse(ctx.layout.isCommandPalettePresented)
+        XCTAssertGreaterThan(ctx.layout.editorFindFocusToken, tokenBeforeSlash)
+
+        ctx.layout.updateEditorFindQuery("alpha")
+        XCTAssertEqual(ctx.layout.editorFindMatchCount, 3)
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 0, length: 5))
+
+        ctx.dispatcher.execute(commandId: "vim.search_next")
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 10, length: 5))
+
+        ctx.dispatcher.execute(commandId: "vim.search_next")
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 21, length: 5))
+
+        ctx.dispatcher.execute(commandId: "vim.search_prev")
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 10, length: 5))
+
+        let tokenBeforeQuestion = ctx.layout.editorFindFocusToken
+        ctx.dispatcher.execute(commandId: "vim.search_backward")
+        XCTAssertEqual(ctx.layout.vimSearchDirection, .backward)
+        XCTAssertTrue(ctx.layout.isEditorFindPresented)
+        XCTAssertFalse(ctx.layout.isEditorReplacePresented)
+        XCTAssertGreaterThan(ctx.layout.editorFindFocusToken, tokenBeforeQuestion)
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 10, length: 5))
+
+        ctx.dispatcher.execute(commandId: "vim.search_next")
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 0, length: 5))
+
+        ctx.dispatcher.execute(commandId: "vim.search_next")
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 21, length: 5))
+
+        ctx.dispatcher.execute(commandId: "vim.search_prev")
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 0, length: 5))
+
+        let coordinator = TypicaKeymapCoordinator(mode: .vim)
+        let executor = TypicaCommandExecutor(onWorkspaceCommand: { commandId in
+            ctx.dispatcher.execute(commandId: commandId)
+        })
+        let buffer = TestableTextBuffer(text: ctx.layout.editorContentDraft)
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "2"), hasMarkedText: false, coordinator: coordinator, target: buffer)
+        _ = try executor.handleKey(HardwareKeyInput(key: "n"), hasMarkedText: false, coordinator: coordinator, target: buffer)
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 10, length: 5))
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "2"), hasMarkedText: false, coordinator: coordinator, target: buffer)
+        _ = try executor.handleKey(HardwareKeyInput(key: "N"), hasMarkedText: false, coordinator: coordinator, target: buffer)
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 0, length: 5))
+    }
+
+    func testVimSearchAndEmacsFindFilePaletteAndLockGuards() throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        let commandIds = Set(ctx.store.commands.map(\.id))
+        let expectedIds = [
+            "vim.search_forward",
+            "vim.search_backward",
+            "vim.search_next",
+            "vim.search_prev",
+            "emacs.find_file",
+        ]
+        for id in expectedIds {
+            XCTAssertTrue(commandIds.contains(id))
+            XCTAssertFalse(CommandPaletteFilter.filter(commands: ctx.store.commands, query: id).isEmpty)
+        }
+
+        _ = try ctx.bridge.setupVault(passphrase: "correct horse battery staple")
+        let vaultFolder = try ctx.store.createFolder(name: "Vault", isVault: true)
+        let secret = try ctx.store.createItem(
+            title: "Vault Secret",
+            content: "secret needle secret",
+            folderId: vaultFolder.id,
+            encrypt: true
+        )
+        let publicNote = try ctx.store.createItem(
+            title: "Public Alpha",
+            content: "public needle",
+            encrypt: false
+        )
+        XCTAssertTrue(ctx.dispatcher.selectItem(secret.item.id))
+
+        ctx.layout.openCommandPalette()
+        ctx.dispatcher.execute(commandId: "emacs.find_file")
+        XCTAssertTrue(ctx.layout.isSearchFocused)
+        XCTAssertFalse(ctx.layout.isCommandPalettePresented)
+        XCTAssertEqual(ctx.layout.lastDispatchedCommandId, "emacs.find_file")
+
+        ctx.layout.isSearchFocused = false
+        let emacsCoordinator = TypicaKeymapCoordinator(mode: .emacs)
+        let executor = TypicaCommandExecutor(onWorkspaceCommand: { commandId in
+            ctx.dispatcher.execute(commandId: commandId)
+        })
+        let buffer = TestableTextBuffer(text: ctx.layout.editorContentDraft)
+        _ = try executor.handleKey(HardwareKeyInput(key: "x", ctrl: true), hasMarkedText: false, coordinator: emacsCoordinator, target: buffer)
+        _ = try executor.handleKey(HardwareKeyInput(key: "f", ctrl: true), hasMarkedText: false, coordinator: emacsCoordinator, target: buffer)
+        XCTAssertTrue(ctx.layout.isSearchFocused)
+
+        ctx.dispatcher.execute(commandId: "vim.search_backward")
+        XCTAssertEqual(ctx.layout.vimSearchDirection, .backward)
+        ctx.layout.updateEditorFindQuery("needle")
+        XCTAssertEqual(ctx.layout.editorFindMatchCount, 1)
+
+        ctx.dispatcher.execute(commandId: "app.lock_vault")
+        XCTAssertFalse(ctx.store.vaultUnlocked)
+        XCTAssertTrue(ctx.layout.editorDraftLocked)
+        XCTAssertFalse(ctx.layout.isEditorFindPresented)
+        XCTAssertEqual(ctx.layout.editorFindMatchCount, 0)
+
+        let vaultFocusToken = ctx.layout.editorFindFocusToken
+        ctx.layout.isSearchFocused = false
+        ctx.dispatcher.execute(commandId: "vim.search_next")
+        ctx.dispatcher.execute(commandId: "vim.search_prev")
+        XCTAssertFalse(ctx.layout.isEditorFindPresented)
+        XCTAssertFalse(ctx.layout.isSearchFocused)
+        XCTAssertEqual(ctx.layout.editorFindFocusToken, vaultFocusToken)
+
+        ctx.dispatcher.execute(commandId: "vim.search_forward")
+        XCTAssertFalse(ctx.layout.isEditorFindPresented)
+        XCTAssertTrue(ctx.layout.isSearchFocused)
+        XCTAssertEqual(ctx.layout.editorFindFocusToken, vaultFocusToken)
+
+        ctx.layout.isSearchFocused = false
+        ctx.dispatcher.execute(commandId: "emacs.find_file")
+        XCTAssertTrue(ctx.layout.isSearchFocused)
+        XCTAssertFalse(ctx.store.vaultUnlocked)
+        XCTAssertTrue(ctx.layout.editorDraftLocked)
+        ctx.store.performSearch("needle")
+        XCTAssertFalse(ctx.store.searchHits.contains(where: { $0.itemId == secret.item.id }))
+        XCTAssertTrue(ctx.store.searchHits.contains(where: { $0.itemId == publicNote.item.id }))
+
+        XCTAssertTrue(ctx.dispatcher.selectItem(publicNote.item.id))
+        ctx.layout.isSearchFocused = false
+        try ctx.store.setLocalPin("1234")
+        ctx.dispatcher.execute(commandId: "app.lock_app")
+        XCTAssertTrue(ctx.store.isAppLocked)
+        XCTAssertEqual(ctx.layout.vimSearchDirection, .forward)
+
+        let appLockFocusToken = ctx.layout.editorFindFocusToken
+        for cmd in expectedIds {
+            ctx.dispatcher.execute(commandId: cmd)
+        }
+        XCTAssertFalse(ctx.layout.isEditorFindPresented)
+        XCTAssertFalse(ctx.layout.isSearchFocused)
+        XCTAssertEqual(ctx.layout.editorFindFocusToken, appLockFocusToken)
+        XCTAssertNotEqual(ctx.layout.lastDispatchedCommandId, "emacs.find_file")
+    }
+
+    func testVimBackwardSearchPromptSelectsPrecedingMatchWrapsAndSubmitsBackwardUntilReset() throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        let note = try ctx.store.createItem(
+            title: "Backward Prompt Note",
+            content: "lead alpha middle alpha tail alpha end",
+            kind: .markdown
+        )
+        XCTAssertTrue(ctx.dispatcher.selectItem(note.item.id))
+
+        ctx.layout.editorSelectionStart = 14
+        ctx.layout.editorSelectionLength = 0
+
+        ctx.dispatcher.execute(commandId: "vim.search_backward")
+        XCTAssertEqual(ctx.layout.vimSearchDirection, .backward)
+        XCTAssertTrue(ctx.layout.isEditorFindPresented)
+        XCTAssertTrue(ctx.layout.isEditorFindPromptBackward)
+
+        ctx.layout.updateEditorFindQuery("alpha")
+        XCTAssertEqual(ctx.layout.editorFindMatchCount, 3)
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 5, length: 5))
+        XCTAssertEqual(ctx.layout.editorSelectionStart, 5)
+        XCTAssertEqual(ctx.layout.editorSelectionLength, 5)
+
+        let submit1 = TypicaWorkspaceView.dispatchEditorFindSubmit(
+            isBackwardPrompt: ctx.layout.isEditorFindPromptBackward,
+            dispatcher: ctx.dispatcher
+        )
+        XCTAssertEqual(submit1, "vim.search_next")
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 29, length: 5))
+
+        let submit2 = TypicaWorkspaceView.dispatchEditorFindSubmit(
+            isBackwardPrompt: ctx.layout.isEditorFindPromptBackward,
+            dispatcher: ctx.dispatcher
+        )
+        XCTAssertEqual(submit2, "vim.search_next")
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 18, length: 5))
+
+        ctx.layout.closeEditorFind()
+        XCTAssertFalse(ctx.layout.isEditorFindPromptBackward)
+
+        ctx.layout.editorSelectionStart = 2
+        ctx.layout.editorSelectionLength = 0
+        ctx.layout.editorFindQuery = ""
+        ctx.dispatcher.execute(commandId: "vim.search_backward")
+        XCTAssertTrue(ctx.layout.isEditorFindPromptBackward)
+        ctx.layout.updateEditorFindQuery("alpha")
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 29, length: 5))
+        XCTAssertEqual(ctx.layout.editorSelectionStart, 29)
+
+        ctx.layout.editorSelectionStart = 14
+        ctx.layout.editorSelectionLength = 0
+        ctx.layout.editorFindQuery = ""
+        ctx.dispatcher.execute(commandId: "editor.find")
+        XCTAssertFalse(ctx.layout.isEditorFindPromptBackward)
+        ctx.layout.updateEditorFindQuery("alpha")
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 18, length: 5))
+        let forwardSubmit = TypicaWorkspaceView.dispatchEditorFindSubmit(
+            isBackwardPrompt: ctx.layout.isEditorFindPromptBackward,
+            dispatcher: ctx.dispatcher
+        )
+        XCTAssertEqual(forwardSubmit, "editor.find_next")
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 29, length: 5))
+
+        ctx.dispatcher.execute(commandId: "vim.search_backward")
+        XCTAssertTrue(ctx.layout.isEditorFindPromptBackward)
+        ctx.dispatcher.execute(commandId: "vim.search_forward")
+        XCTAssertFalse(ctx.layout.isEditorFindPromptBackward)
+
+        ctx.dispatcher.execute(commandId: "vim.search_backward")
+        XCTAssertTrue(ctx.layout.isEditorFindPromptBackward)
+        ctx.dispatcher.execute(commandId: "emacs.isearch_forward")
+        XCTAssertFalse(ctx.layout.isEditorFindPromptBackward)
+
+        ctx.dispatcher.execute(commandId: "vim.search_backward")
+        XCTAssertTrue(ctx.layout.isEditorFindPromptBackward)
+        ctx.dispatcher.execute(commandId: "emacs.isearch_backward")
+        XCTAssertFalse(ctx.layout.isEditorFindPromptBackward)
+    }
 }

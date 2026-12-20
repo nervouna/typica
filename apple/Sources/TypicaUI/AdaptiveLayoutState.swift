@@ -47,6 +47,11 @@ public enum WorkspaceSplitOrientation: String, Equatable, Sendable {
     case vertical
 }
 
+public enum VimSearchDirection: String, Equatable, Sendable {
+    case forward
+    case backward
+}
+
 public struct SplitPaneEditorState: Equatable, Sendable {
     public var itemId: String?
     public var selectionStart: Int
@@ -117,6 +122,8 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
     public private(set) var editorFindActiveMatchRange: NSRange?
     public private(set) var editorFindRevealToken: Int = 0
     public private(set) var editorFindFocusToken: Int = 0
+    public var vimSearchDirection: VimSearchDirection = .forward
+    public var isEditorFindPromptBackward: Bool = false
     public var isInspectorPresented: Bool = false
     public var isCommandPalettePresented: Bool = false
     public var isSettingsPresented: Bool = false
@@ -1093,7 +1100,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         }
     }
 
-    public func openEditorFind(includeReplace: Bool = false) {
+    public func openEditorFind(includeReplace: Bool = false, backward: Bool = false) {
         guard selectedItemId != nil, !editorDraftLocked else {
             return
         }
@@ -1102,6 +1109,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
             isEditorFocused = false
         }
         isEditorFindPresented = true
+        isEditorFindPromptBackward = backward
         if includeReplace {
             isEditorReplacePresented = true
         }
@@ -1113,6 +1121,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
     public func closeEditorFind() {
         isEditorFindPresented = false
         isEditorReplacePresented = false
+        isEditorFindPromptBackward = false
     }
 
     public func updateEditorFindQuery(_ query: String) {
@@ -1145,7 +1154,8 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         }
         let chosenIndex = resolveActiveMatchIndex(
             in: matches,
-            preferredSelection: NSRange(location: editorSelectionStart, length: editorSelectionLength)
+            preferredSelection: NSRange(location: editorSelectionStart, length: editorSelectionLength),
+            backward: syncSelection && isEditorFindPromptBackward
         )
         editorFindActiveMatchIndex = chosenIndex
         editorFindActiveMatchRange = matches[chosenIndex]
@@ -1376,6 +1386,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         if closeBar {
             isEditorFindPresented = false
             isEditorReplacePresented = false
+            isEditorFindPromptBackward = false
         }
         if clearQueries {
             editorFindQuery = ""
@@ -1407,9 +1418,19 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         return ranges
     }
 
-    private func resolveActiveMatchIndex(in matches: [NSRange], preferredSelection: NSRange) -> Int {
+    private func resolveActiveMatchIndex(
+        in matches: [NSRange],
+        preferredSelection: NSRange,
+        backward: Bool = false
+    ) -> Int {
         if let exact = matches.firstIndex(of: preferredSelection) {
             return exact
+        }
+        if backward {
+            if let preceding = matches.lastIndex(where: { $0.location <= preferredSelection.location }) {
+                return preceding
+            }
+            return matches.count - 1
         }
         if let forward = matches.firstIndex(where: { $0.location >= preferredSelection.location }) {
             return forward
@@ -1468,6 +1489,8 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         focusedPane = nil
         isEditorFocused = false
         isSearchFocused = false
+        vimSearchDirection = .forward
+        isEditorFindPromptBackward = false
         openTabItemIds = []
         tabTitlesByItemId = [:]
         navigationBackStack = []
