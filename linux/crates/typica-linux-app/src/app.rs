@@ -20,18 +20,18 @@ use typica_linux_core::{
     ChangePasswordRequest, ChangePasswordResponse, ConfigFetchExecution, ConfigLoadRunner,
     ConfigLoadTicket, ConfigSaveExecution, ConfigSaveRunner, ConfigSaveTicket,
     CreateAuthTokenRequest, CreatePublicShareRequest, CreatedAuthTokenResponse,
-    EditorFindReplaceState, EditorPresentationMode, ExportFormat, FocusPane, GraphLoadRunner,
-    GraphLoadTicket, GraphOutcome, GraphResolveRunner, GraphResolveTicket, ImeAction,
-    ImeCoordinator, KEYRING_APPLICATION_ID, KeyModifiers, LayoutMode, LinuxCoreError,
+    EditorFindReplaceState, EditorPresentationMode, EmacsEditorState, ExportFormat, FocusPane,
+    GraphLoadRunner, GraphLoadTicket, GraphOutcome, GraphResolveRunner, GraphResolveTicket,
+    ImeAction, ImeCoordinator, KEYRING_APPLICATION_ID, KeyModifiers, LayoutMode, LinuxCoreError,
     LinuxFolderPatch, LinuxItemCreate, LinuxItemPatch, LinuxKeymapController, LinuxSyncRunner,
     LinuxVaultRotationRunner, LinuxWorkspaceState, PasskeyLoadTicket, PasskeyRecord,
     PasskeyRevokeTicket, PasswordChangeTicket, PendingRemoteKeymapOverrides, PublicShareRecord,
     RevokeAuthTokenResponse, RevokePasskeyResponse, RevokePublicShareResponse, SaveDraftOutcome,
     SearchMode, SecretKeyring, ShareCreateTicket, ShareExpiryPreset, ShareLoadTicket,
     ShareRevokeTicket, SplitOrientation, SyncReport, SyncRunOutcome, TextBufferEdit,
-    ThemeStudioDraft, TokenCreateTicket, TokenExpiryPreset, TokenLoadTicket, TokenRevokeTicket,
-    VaultRotationExecution, VaultRotationOutcome, VimEditorState, VimSearchDirection,
-    WorkspaceSearchHit,
+    TextBufferTransform, ThemeStudioDraft, TokenCreateTicket, TokenExpiryPreset, TokenLoadTicket,
+    TokenRevokeTicket, VaultRotationExecution, VaultRotationOutcome, VimEditorState,
+    VimSearchDirection, WorkspaceSearchHit,
 };
 use typica_model::{
     AiIndexPolicy, AiIndexStatus, EncryptionMode, Folder, ItemKind, ItemRevision, Tag,
@@ -137,6 +137,7 @@ struct AppContext {
     workspace: LinuxWorkspaceState,
     key_controller: LinuxKeymapController,
     vim_editor: VimEditorState,
+    emacs_editor: EmacsEditorState,
     css: ThemeCssController,
     decorator: Rc<RefCell<MarkdownLiveDecorator>>,
     viewer_pane: Rc<MultiFormatViewerPane>,
@@ -238,6 +239,7 @@ struct AppContext {
     watch_in_flight: bool,
     sync_in_flight: bool,
     sync_programmatic_edit: Rc<Cell<bool>>,
+    suppress_yank_invalidation: Rc<Cell<bool>>,
 }
 
 fn truncate_snippet(raw: &str, max_chars: usize) -> String {
@@ -694,6 +696,57 @@ fn resolve_window_emacs_isearch_command(
             Some(CommandId::EmacsIsearchBackward)
         }
         _ => None,
+    }
+}
+
+const EMACS_RECENTER_YALIGN: f64 = 0.5;
+
+fn should_invalidate_emacs_yank_pop(command: CommandId) -> bool {
+    !matches!(command, CommandId::EmacsYank | CommandId::EmacsYankPop)
+}
+
+fn emacs_editor_cursor_and_selection(
+    command: CommandId,
+    point_char: usize,
+    selection_range: (usize, usize),
+) -> (usize, usize) {
+    if matches!(
+        command,
+        CommandId::EmacsSetMark
+            | CommandId::EmacsExchangePointAndMark
+            | CommandId::EmacsKillLine
+            | CommandId::EmacsKeyboardQuit
+    ) {
+        (point_char, 0)
+    } else {
+        selection_range
+    }
+}
+
+fn apply_editor_buffer_outcome(
+    view: &gtk4::TextView,
+    buf: &gtk4::TextBuffer,
+    insert_mark: &gtk4::TextMark,
+    transform: Option<TextBufferTransform>,
+    selection: Option<(usize, usize)>,
+) {
+    if let Some(transform) = transform {
+        if transform.changed {
+            apply_buffer_transform_undoable(
+                view,
+                buf,
+                &transform.edits,
+                &transform.content,
+                transform.cursor_offset,
+                transform.selection_len,
+            );
+        } else {
+            apply_buffer_selection_chars(buf, transform.cursor_offset, transform.selection_len);
+            view.scroll_mark_onscreen(insert_mark);
+        }
+    } else if let Some((cursor, sel_len)) = selection {
+        apply_buffer_selection_chars(buf, cursor, sel_len);
+        view.scroll_mark_onscreen(insert_mark);
     }
 }
 
@@ -1199,6 +1252,7 @@ impl SecurityUiContext for AppContext {
         clear_list_box(&self.item_list);
         self.trash_bar.set_visible(false);
         *self.last_inspector_item.borrow_mut() = None;
+        self.emacs_editor.clear_buffer_state();
         {
             let _edit_guard = ProgrammaticEditGuard::new(self.sync_programmatic_edit.clone());
             self.search_entry.set_text("");
@@ -1831,6 +1885,7 @@ impl AppContext {
         ) = {
             let mut guard = ctx.borrow_mut();
             guard.vim_editor.clear_transient_state();
+            guard.emacs_editor.clear_buffer_state();
             if guard.key_controller.mode() == KeymapMode::Vim {
                 let vm = guard.key_controller.vim_mode();
                 guard.vim_editor.sync_mode(vm);
@@ -2761,6 +2816,21 @@ impl AppContext {
                         }
                     }
                 }
+            }
+        }
+        if matches!(
+            kind,
+            None | Some(ItemKind::Markdown) | Some(ItemKind::Plaintext)
+        ) && !edits.is_empty()
+        {
+            let mut guard = ctx.borrow_mut();
+            guard.emacs_editor.invalidate_yank_pop();
+            for edit in edits.iter().rev() {
+                let deleted = edit.char_end.saturating_sub(edit.char_start);
+                let inserted = edit.replacement.chars().count();
+                guard
+                    .emacs_editor
+                    .adjust_marks_for_edit(edit.char_start, deleted, inserted);
             }
         }
         Self::sync_find_replace_ui(ctx, select_find_match, false);
@@ -4183,6 +4253,9 @@ impl AppContext {
         if ctx.borrow().workspace.is_app_locked() {
             return false;
         }
+        if should_invalidate_emacs_yank_pop(inv.command) {
+            ctx.borrow_mut().emacs_editor.invalidate_yank_pop();
+        }
         match inv.command {
             CommandId::NavCommandPalette
             | CommandId::NavQuickOpen
@@ -4741,11 +4814,14 @@ impl AppContext {
         let mut iter = buf.iter_at_mark(&insert_mark);
         let editable = view.is_editable();
 
+        let start = buf.start_iter();
+        let end = buf.end_iter();
+        let text = buf.text(&start, &end, false).to_string();
+        let selection_range = buffer_selection_char_range(buf);
+        let point_char = iter.offset().max(0) as usize;
+
         let outcome = {
-            let start = buf.start_iter();
-            let end = buf.end_iter();
-            let text = buf.text(&start, &end, false).to_string();
-            let (cursor_char, selection_len) = buffer_selection_char_range(buf);
+            let (cursor_char, selection_len) = selection_range;
             let mut guard = ctx.borrow_mut();
             let keymap_mode = guard.key_controller.mode();
             let vim_mode_after = guard.key_controller.vim_mode();
@@ -4786,27 +4862,73 @@ impl AppContext {
                     buf.paste_clipboard(&view.clipboard(), None, editable);
                     view.scroll_mark_onscreen(&insert_mark);
                 }
-            } else if let Some(transform) = outcome.transform {
-                if transform.changed {
-                    apply_buffer_transform_undoable(
-                        view,
-                        buf,
-                        &transform.edits,
-                        &transform.content,
-                        transform.cursor_offset,
-                        transform.selection_len,
-                    );
-                } else {
-                    apply_buffer_selection_chars(
-                        buf,
-                        transform.cursor_offset,
-                        transform.selection_len,
-                    );
+            } else {
+                apply_editor_buffer_outcome(
+                    view,
+                    buf,
+                    &insert_mark,
+                    outcome.transform,
+                    outcome.selection,
+                );
+            }
+            return true;
+        }
+
+        let (emacs_outcome, suppress_yank_flag) = {
+            let (emacs_cursor, emacs_sel_len) =
+                emacs_editor_cursor_and_selection(inv.command, point_char, selection_range);
+            let mut guard = ctx.borrow_mut();
+            let outcome = guard.emacs_editor.execute_with_point(
+                &text,
+                emacs_cursor,
+                emacs_sel_len,
+                point_char,
+                editable,
+                inv,
+            );
+            (outcome, guard.suppress_yank_invalidation.clone())
+        };
+
+        if emacs_outcome.handled {
+            if let Some(ref clip_text) = emacs_outcome.clipboard_write {
+                view.clipboard().set_text(clip_text);
+            }
+            if emacs_outcome.paste_system_clipboard {
+                if editable {
+                    buf.paste_clipboard(&view.clipboard(), None, editable);
                     view.scroll_mark_onscreen(&insert_mark);
                 }
-            } else if let Some((cursor, sel_len)) = outcome.selection {
-                apply_buffer_selection_chars(buf, cursor, sel_len);
-                view.scroll_mark_onscreen(&insert_mark);
+            } else {
+                let _yank_guard =
+                    matches!(inv.command, CommandId::EmacsYank | CommandId::EmacsYankPop)
+                        .then(|| ProgrammaticEditGuard::new(suppress_yank_flag));
+                apply_editor_buffer_outcome(
+                    view,
+                    buf,
+                    &insert_mark,
+                    emacs_outcome.transform,
+                    emacs_outcome.selection,
+                );
+            }
+            if emacs_outcome.recenter {
+                let mut center_iter = buf.iter_at_mark(&insert_mark);
+                view.scroll_to_iter(&mut center_iter, 0.0, true, 0.0, EMACS_RECENTER_YALIGN);
+            }
+            if emacs_outcome.quit_requested {
+                let was_find_visible = {
+                    let mut guard = ctx.borrow_mut();
+                    let was_visible = guard.workspace.layout().find_replace.visible;
+                    if was_visible {
+                        guard.workspace.layout_mut().close_editor_find();
+                    }
+                    guard.clear_status();
+                    was_visible
+                };
+                let quit_iter = buf.iter_at_mark(&insert_mark);
+                buf.place_cursor(&quit_iter);
+                if was_find_visible {
+                    Self::sync_find_replace_ui(ctx, false, false);
+                }
             }
             return true;
         }
@@ -4918,25 +5040,6 @@ impl AppContext {
                 }
                 true
             }
-            CommandId::EmacsKillLine => {
-                if editable {
-                    let mut end = iter;
-                    if end.ends_line() {
-                        if !end.is_end() {
-                            end.forward_char();
-                        }
-                    } else {
-                        end.forward_to_line_end();
-                    }
-                    if iter.offset() < end.offset() {
-                        buf.begin_user_action();
-                        buf.delete(&mut iter, &mut end);
-                        buf.end_user_action();
-                        view.scroll_mark_onscreen(&insert_mark);
-                    }
-                }
-                true
-            }
             CommandId::VimUndo | CommandId::EmacsUndo | CommandId::EditorUndo => {
                 if editable && buf.can_undo() {
                     for _ in 0..count {
@@ -4977,22 +5080,6 @@ impl AppContext {
             }
             CommandId::EditorPaste => {
                 buf.paste_clipboard(&view.clipboard(), None, editable);
-                true
-            }
-            CommandId::EmacsKeyboardQuit => {
-                let was_find_visible = {
-                    let mut guard = ctx.borrow_mut();
-                    let was_visible = guard.workspace.layout().find_replace.visible;
-                    if was_visible {
-                        guard.workspace.layout_mut().close_editor_find();
-                    }
-                    guard.clear_status();
-                    was_visible
-                };
-                buf.place_cursor(&iter);
-                if was_find_visible {
-                    Self::sync_find_replace_ui(ctx, false, false);
-                }
                 true
             }
             _ => false,
@@ -5366,6 +5453,7 @@ pub fn build_application() -> adw::Application {
         editor_split_paned.set_shrink_end_child(false);
 
         let sync_programmatic_edit = Rc::new(Cell::new(false));
+        let suppress_yank_invalidation = Rc::new(Cell::new(false));
         let decorator = Rc::new(RefCell::new(MarkdownLiveDecorator::new()));
         let draft_content_sink: Rc<RefCell<Option<Rc<RefCell<AppContext>>>>> =
             Rc::new(RefCell::new(None));
@@ -5652,6 +5740,7 @@ pub fn build_application() -> adw::Application {
             workspace,
             key_controller,
             vim_editor: VimEditorState::new(),
+            emacs_editor: EmacsEditorState::new(),
             css,
             decorator: decorator.clone(),
             viewer_pane,
@@ -5753,6 +5842,7 @@ pub fn build_application() -> adw::Application {
             watch_in_flight: false,
             sync_in_flight: false,
             sync_programmatic_edit: sync_programmatic_edit.clone(),
+            suppress_yank_invalidation: suppress_yank_invalidation.clone(),
         }));
         ctx.borrow_mut().self_weak = Some(Rc::downgrade(&ctx));
         *draft_content_sink.borrow_mut() = Some(ctx.clone());
@@ -6177,6 +6267,45 @@ pub fn build_application() -> adw::Application {
         {
             let ctx_ref = ctx.clone();
             let sync_flag = sync_programmatic_edit.clone();
+            editor_buffer.connect_insert_text(move |_buf, location, text| {
+                if sync_flag.get() {
+                    return;
+                }
+                let edit_start = location.offset().max(0) as usize;
+                let inserted_chars = text.chars().count();
+                if inserted_chars > 0 {
+                    let mut guard = ctx_ref.borrow_mut();
+                    guard
+                        .emacs_editor
+                        .adjust_marks_for_edit(edit_start, 0, inserted_chars);
+                }
+            });
+        }
+
+        {
+            let ctx_ref = ctx.clone();
+            let sync_flag = sync_programmatic_edit.clone();
+            editor_buffer.connect_delete_range(move |_buf, start, end| {
+                if sync_flag.get() {
+                    return;
+                }
+                let start_char = start.offset().max(0) as usize;
+                let end_char = end.offset().max(0) as usize;
+                let edit_start = start_char.min(end_char);
+                let deleted_chars = end_char.max(start_char).saturating_sub(edit_start);
+                if deleted_chars > 0 {
+                    let mut guard = ctx_ref.borrow_mut();
+                    guard
+                        .emacs_editor
+                        .adjust_marks_for_edit(edit_start, deleted_chars, 0);
+                }
+            });
+        }
+
+        {
+            let ctx_ref = ctx.clone();
+            let sync_flag = sync_programmatic_edit.clone();
+            let suppress_yank_flag = suppress_yank_invalidation.clone();
             let dec_ref = decorator.clone();
             editor_buffer.connect_changed(move |buf| {
                 if sync_flag.get() {
@@ -6195,6 +6324,9 @@ pub fn build_application() -> adw::Application {
                     refresh_find_ui,
                 ) = {
                     let mut guard = ctx_ref.borrow_mut();
+                    if !suppress_yank_flag.get() {
+                        guard.emacs_editor.invalidate_yank_pop();
+                    }
                     let layout = guard.workspace.layout_mut();
                     layout.draft.content_draft = text.clone();
                     layout.editor_cursor_offset = cursor_char;
@@ -6234,6 +6366,7 @@ pub fn build_application() -> adw::Application {
         {
             let ctx_ref = ctx.clone();
             let sync_flag = sync_programmatic_edit.clone();
+            let suppress_yank_flag = suppress_yank_invalidation.clone();
             let dec_ref = decorator.clone();
             editor_buffer.connect_mark_set(move |buf, _iter, mark| {
                 if sync_flag.get() {
@@ -6246,6 +6379,9 @@ pub fn build_application() -> adw::Application {
                     let (cursor_char, sel_len) = buffer_selection_char_range(buf);
                     let (theme, is_md, mode, find_replace) = {
                         let mut guard = ctx_ref.borrow_mut();
+                        if !suppress_yank_flag.get() {
+                            guard.emacs_editor.invalidate_yank_pop();
+                        }
                         let layout = guard.workspace.layout_mut();
                         layout.editor_cursor_offset = cursor_char;
                         layout.editor_selection_len = sel_len;
@@ -8034,5 +8170,54 @@ mod tests {
                 focus_active_pane: false,
             }
         );
+    }
+
+    #[test]
+    fn emacs_yank_pop_invalidation_cursor_and_recenter_helpers() {
+        assert!(!should_invalidate_emacs_yank_pop(CommandId::EmacsYank));
+        assert!(!should_invalidate_emacs_yank_pop(CommandId::EmacsYankPop));
+        assert!(should_invalidate_emacs_yank_pop(
+            CommandId::EmacsMoveForwardChar
+        ));
+        assert!(should_invalidate_emacs_yank_pop(CommandId::EmacsSetMark));
+        assert!(should_invalidate_emacs_yank_pop(CommandId::EmacsKillLine));
+        assert!(should_invalidate_emacs_yank_pop(CommandId::EmacsKillRegion));
+        assert!(should_invalidate_emacs_yank_pop(CommandId::EmacsCopyRegion));
+        assert!(should_invalidate_emacs_yank_pop(CommandId::EmacsRecenter));
+        assert!(should_invalidate_emacs_yank_pop(
+            CommandId::EmacsKeyboardQuit
+        ));
+        assert!(should_invalidate_emacs_yank_pop(CommandId::ItemSave));
+
+        assert_eq!(
+            emacs_editor_cursor_and_selection(CommandId::EmacsSetMark, 9, (2, 7)),
+            (9, 0)
+        );
+        assert_eq!(
+            emacs_editor_cursor_and_selection(CommandId::EmacsExchangePointAndMark, 9, (2, 7)),
+            (9, 0)
+        );
+        assert_eq!(
+            emacs_editor_cursor_and_selection(CommandId::EmacsKillLine, 9, (2, 7)),
+            (9, 0)
+        );
+        assert_eq!(
+            emacs_editor_cursor_and_selection(CommandId::EmacsKeyboardQuit, 9, (2, 7)),
+            (9, 0)
+        );
+        assert_eq!(
+            emacs_editor_cursor_and_selection(CommandId::EmacsKillRegion, 9, (2, 7)),
+            (2, 7)
+        );
+        assert_eq!(
+            emacs_editor_cursor_and_selection(CommandId::EmacsCopyRegion, 9, (2, 7)),
+            (2, 7)
+        );
+        assert_eq!(
+            emacs_editor_cursor_and_selection(CommandId::EmacsYank, 9, (2, 7)),
+            (2, 7)
+        );
+
+        assert!((EMACS_RECENTER_YALIGN - 0.5).abs() < f64::EPSILON);
     }
 }
