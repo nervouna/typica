@@ -599,20 +599,29 @@ enum WindowEmacsResolution {
     Dispatch(CommandId),
 }
 
-fn resolve_window_emacs_command(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowEmacsContext {
     app_locked: bool,
     has_visible_dialog: bool,
     mode: KeymapMode,
     editor_focused: bool,
     entry_focused: bool,
     ctrl_x_pending: bool,
+}
+
+fn resolve_window_emacs_command(
+    ctx: WindowEmacsContext,
     code: typica_keymap::KeyCode,
     mods: KeyModifiers,
 ) -> WindowEmacsResolution {
-    if app_locked || has_visible_dialog || mode != KeymapMode::Emacs || editor_focused {
+    if ctx.app_locked
+        || ctx.has_visible_dialog
+        || ctx.mode != KeymapMode::Emacs
+        || ctx.editor_focused
+    {
         return WindowEmacsResolution::None;
     }
-    if ctrl_x_pending {
+    if ctx.ctrl_x_pending {
         if mods.ctrl && !mods.alt && !mods.meta && !mods.shift {
             return match code {
                 typica_keymap::KeyCode::Char('f') | typica_keymap::KeyCode::Char('F') => {
@@ -638,7 +647,7 @@ fn resolve_window_emacs_command(
         && !mods.alt
         && !mods.meta
         && !mods.shift
-        && !entry_focused
+        && !ctx.entry_focused
         && matches!(
             code,
             typica_keymap::KeyCode::Char('x') | typica_keymap::KeyCode::Char('X')
@@ -6572,12 +6581,14 @@ pub fn build_application() -> adw::Application {
                     )
                 };
                 match resolve_window_emacs_command(
-                    false,
-                    has_visible_dialog,
-                    mode,
-                    editor_has_focus,
-                    entry_has_focus,
-                    was_ctrl_x_pending,
+                    WindowEmacsContext {
+                        app_locked: false,
+                        has_visible_dialog,
+                        mode,
+                        editor_focused: editor_has_focus,
+                        entry_focused: entry_has_focus,
+                        ctrl_x_pending: was_ctrl_x_pending,
+                    },
                     ev.code,
                     mods,
                 ) {
@@ -7745,40 +7756,35 @@ mod tests {
             alt: true,
             ..Default::default()
         };
+        let base_emacs = WindowEmacsContext {
+            app_locked: false,
+            has_visible_dialog: false,
+            mode: KeymapMode::Emacs,
+            editor_focused: false,
+            entry_focused: false,
+            ctrl_x_pending: false,
+        };
         assert_eq!(
             resolve_window_emacs_command(
-                false,
-                false,
-                KeymapMode::Emacs,
-                false,
-                true,
-                false,
+                WindowEmacsContext {
+                    entry_focused: true,
+                    ..base_emacs
+                },
                 typica_keymap::KeyCode::Char('x'),
                 alt,
             ),
             WindowEmacsResolution::Dispatch(CommandId::EmacsExecuteExtendedCommand)
         );
         assert_eq!(
-            resolve_window_emacs_command(
-                false,
-                false,
-                KeymapMode::Emacs,
-                false,
-                false,
-                false,
-                typica_keymap::KeyCode::Char('x'),
-                ctrl,
-            ),
+            resolve_window_emacs_command(base_emacs, typica_keymap::KeyCode::Char('x'), ctrl),
             WindowEmacsResolution::PrefixPending
         );
         assert_eq!(
             resolve_window_emacs_command(
-                false,
-                false,
-                KeymapMode::Emacs,
-                false,
-                true,
-                false,
+                WindowEmacsContext {
+                    entry_focused: true,
+                    ..base_emacs
+                },
                 typica_keymap::KeyCode::Char('x'),
                 ctrl,
             ),
@@ -7786,12 +7792,10 @@ mod tests {
         );
         assert_eq!(
             resolve_window_emacs_command(
-                false,
-                false,
-                KeymapMode::Emacs,
-                false,
-                false,
-                true,
+                WindowEmacsContext {
+                    ctrl_x_pending: true,
+                    ..base_emacs
+                },
                 typica_keymap::KeyCode::Char('f'),
                 ctrl,
             ),
@@ -7799,12 +7803,10 @@ mod tests {
         );
         assert_eq!(
             resolve_window_emacs_command(
-                false,
-                false,
-                KeymapMode::Emacs,
-                false,
-                false,
-                true,
+                WindowEmacsContext {
+                    ctrl_x_pending: true,
+                    ..base_emacs
+                },
                 typica_keymap::KeyCode::Char('s'),
                 ctrl,
             ),
@@ -7812,12 +7814,10 @@ mod tests {
         );
         assert_eq!(
             resolve_window_emacs_command(
-                true,
-                false,
-                KeymapMode::Emacs,
-                false,
-                false,
-                false,
+                WindowEmacsContext {
+                    app_locked: true,
+                    ..base_emacs
+                },
                 typica_keymap::KeyCode::Char('x'),
                 alt,
             ),
@@ -7825,12 +7825,11 @@ mod tests {
         );
         assert_eq!(
             resolve_window_emacs_command(
-                false,
-                true,
-                KeymapMode::Emacs,
-                false,
-                false,
-                true,
+                WindowEmacsContext {
+                    has_visible_dialog: true,
+                    ctrl_x_pending: true,
+                    ..base_emacs
+                },
                 typica_keymap::KeyCode::Char('f'),
                 ctrl,
             ),
@@ -7838,12 +7837,10 @@ mod tests {
         );
         assert_eq!(
             resolve_window_emacs_command(
-                false,
-                false,
-                KeymapMode::Vim,
-                false,
-                false,
-                false,
+                WindowEmacsContext {
+                    mode: KeymapMode::Vim,
+                    ..base_emacs
+                },
                 typica_keymap::KeyCode::Char('x'),
                 alt,
             ),
