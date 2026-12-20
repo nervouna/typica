@@ -11,6 +11,7 @@ pub mod shares;
 pub mod theme_css;
 pub mod tokens;
 pub mod viewers;
+pub mod vim_editor;
 pub mod workspace;
 
 pub use auth::{
@@ -92,6 +93,7 @@ pub use viewers::{
     LinkViewerMode, LinkViewerModel, MediaTranscriptSegment, MediaViewerModel, SanitizedHtmlResult,
     StructuredViewerMode, XmlTreeModel, XmlTreeNode, XmlViewerMode, parse_csv_table,
 };
+pub use vim_editor::{VimEditorOutcome, VimEditorState};
 pub use workspace::{
     ColdStartSnapshot, ExportFormat, ExportedItem, FilterCriteria, ItemView, ItemViewDetail,
     LinuxBlobService, LinuxFolderPatch, LinuxItemCreate, LinuxItemPatch, LinuxSyncRunner,
