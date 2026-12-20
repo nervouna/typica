@@ -97,6 +97,16 @@ public sealed class KeymapParityAndEditingTests
         executor.HandleKey(new KeyInputEvent("s", Ctrl: true), controller, buffer);
         Assert.Contains("emacs.save_buffer", workspaceCommands);
 
+        var isearchForward = executor.HandleKey(new KeyInputEvent("s", Ctrl: true), controller, buffer);
+        Assert.True(isearchForward.Consumed);
+        Assert.Equal("emacs.isearch_forward", isearchForward.Invocations.FirstOrDefault()?.CommandId);
+        Assert.Contains("emacs.isearch_forward", workspaceCommands);
+
+        var isearchBackward = executor.HandleKey(new KeyInputEvent("r", Ctrl: true), controller, buffer);
+        Assert.True(isearchBackward.Consumed);
+        Assert.Equal("emacs.isearch_backward", isearchBackward.Invocations.FirstOrDefault()?.CommandId);
+        Assert.Contains("emacs.isearch_backward", workspaceCommands);
+
         controller.SetMode(FfiKeymapMode.Vim);
         buffer.Reset("one two three\n(inside parens)\nline3\nline4");
         executor.HandleKey(new KeyInputEvent("w"), controller, buffer);

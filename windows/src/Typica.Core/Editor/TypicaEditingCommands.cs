@@ -857,6 +857,8 @@ public sealed class TypicaEditingCommandExecutor
             "editor.find_next" or
             "editor.find_prev" or
             "editor.replace" or
+            "emacs.isearch_forward" or
+            "emacs.isearch_backward" or
             "emacs.execute_extended_command" or
             "emacs.save_buffer" or
             "emacs.find_file" or

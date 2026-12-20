@@ -41,6 +41,37 @@ public sealed class WorkspaceCommandDispatcher
 
     public static bool SupportsInEditorFind(FfiItem item) => WorkspaceLayoutState.SupportsInEditorFind(item);
 
+    public static string? ResolveAcceleratorCommand(
+        string commandId,
+        FfiKeymapMode keymapMode,
+        bool isRichEditFocused,
+        bool isModalDialogOpen)
+    {
+        if (string.IsNullOrWhiteSpace(commandId))
+        {
+            return null;
+        }
+        if (string.Equals(commandId, "nav.close_tab", StringComparison.Ordinal))
+        {
+            return keymapMode == FfiKeymapMode.Emacs && isRichEditFocused ? null : commandId;
+        }
+        if (string.Equals(commandId, "item.save", StringComparison.Ordinal))
+        {
+            if (keymapMode != FfiKeymapMode.Emacs)
+            {
+                return commandId;
+            }
+            return isModalDialogOpen || isRichEditFocused ? null : "emacs.isearch_forward";
+        }
+        if (string.Equals(commandId, "emacs.isearch_backward", StringComparison.Ordinal))
+        {
+            return keymapMode != FfiKeymapMode.Emacs || isModalDialogOpen || isRichEditFocused
+                ? null
+                : commandId;
+        }
+        return commandId;
+    }
+
     public bool Execute(string commandId)
     {
         if (string.IsNullOrWhiteSpace(commandId) || _isAppLocked?.Invoke() == true || _store.IsAppLocked)
@@ -156,6 +187,12 @@ public sealed class WorkspaceCommandDispatcher
                     return _layout.FindReplace.Open(includeReplace: false);
                 }
                 return _layout.FindReplace.FindPrevious();
+
+            case "emacs.isearch_forward":
+                return HandleEmacsIsearch(forward: true);
+
+            case "emacs.isearch_backward":
+                return HandleEmacsIsearch(forward: false);
 
             case "editor.replace":
                 _layout.CloseCommandPalette();
@@ -748,6 +785,28 @@ public sealed class WorkspaceCommandDispatcher
             return true;
         }
         return false;
+    }
+
+    private bool HandleEmacsIsearch(bool forward)
+    {
+        _layout.CloseCommandPalette();
+        if (_store.IsVaultLockedScreenActive)
+        {
+            _layout.FindReplace.Close();
+            return false;
+        }
+        if (!_layout.CanUseInEditorFind)
+        {
+            _layout.FindReplace.Close();
+            _layout.NotifySearchFocused();
+            _onFocusSearch?.Invoke();
+            return true;
+        }
+        if (!_layout.FindReplace.IsVisible || string.IsNullOrEmpty(_layout.FindReplace.FindText))
+        {
+            return _layout.FindReplace.Open(includeReplace: false);
+        }
+        return forward ? _layout.FindReplace.FindNext() : _layout.FindReplace.FindPrevious();
     }
 
     private void SyncLayoutFromStore()
