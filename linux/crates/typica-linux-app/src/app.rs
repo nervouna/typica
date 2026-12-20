@@ -6469,7 +6469,7 @@ pub fn build_application() -> adw::Application {
                         mode,
                         editor_has_focus,
                         ev.code,
-                        ev.modifiers,
+                        mods,
                     ) {
                         AppContext::dispatch_command(&ctx_ref, command);
                         return glib::Propagation::Stop;
