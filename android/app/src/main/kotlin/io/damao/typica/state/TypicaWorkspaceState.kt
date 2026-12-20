@@ -6212,6 +6212,11 @@ class TypicaWorkspaceState(
             }
             "emacs.isearch_forward" -> handleEmacsIsearch(forward = true)
             "emacs.isearch_backward" -> handleEmacsIsearch(forward = false)
+            "emacs.keyboard_quit" -> {
+                closeEditorFind()
+                closeCommandPalette()
+                return
+            }
             "vim.search_forward" -> handleVimSearch(forward = true)
             "vim.search_backward" -> handleVimSearch(forward = false)
             "vim.search_next" -> handleVimSearchRepeat(reverse = false)
