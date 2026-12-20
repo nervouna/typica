@@ -82,6 +82,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -1741,6 +1751,7 @@ fun EditorPane(
             EditorFindReplaceBar(
                 state = state,
                 canReplace = detail?.item?.deletedAt == null && !draft.isReadOnly && !draft.isLocked,
+                hasModalOpen = showAddTagDialog || confirmPermanentDelete,
                 onQueryChange = onEditorFindQueryChange,
                 onReplaceQueryChange = onEditorReplaceQueryChange,
                 onToggleCaseSensitive = { onToggleEditorFindCaseSensitive(!state.isEditorFindCaseSensitive) },
@@ -1750,6 +1761,7 @@ fun EditorPane(
                 onReplaceCurrent = onReplaceCurrentMatch,
                 onReplaceAll = onReplaceAllMatches,
                 onClose = onCloseEditorFind,
+                onExecuteCommand = onExecuteCommand,
             )
         }
 
@@ -1867,10 +1879,55 @@ fun EditorPane(
     }
 }
 
+internal fun handleEditorFindBarEmacsIsearchKey(
+    key: Key,
+    isKeyDown: Boolean,
+    isCtrlPressed: Boolean,
+    isAltPressed: Boolean,
+    isShiftPressed: Boolean,
+    isMetaPressed: Boolean,
+    state: WorkspaceUiState,
+    hasLocalModalOpen: Boolean = false,
+    onExecuteCommand: (String) -> Unit,
+): Boolean {
+    if (hasLocalModalOpen || !state.isEditorFindVisible) {
+        return false
+    }
+    val commandId = resolveEmacsIsearchShortcutCommand(
+        key = key,
+        isKeyDown = isKeyDown,
+        isCtrlPressed = isCtrlPressed,
+        isAltPressed = isAltPressed,
+        isShiftPressed = isShiftPressed,
+        isMetaPressed = isMetaPressed,
+        state = state,
+    ) ?: return false
+    onExecuteCommand(commandId)
+    return true
+}
+
+internal fun handleEditorFindBarEmacsIsearchKeyEvent(
+    keyEvent: KeyEvent,
+    state: WorkspaceUiState,
+    hasLocalModalOpen: Boolean = false,
+    onExecuteCommand: (String) -> Unit,
+): Boolean = handleEditorFindBarEmacsIsearchKey(
+    key = keyEvent.key,
+    isKeyDown = keyEvent.type == KeyEventType.KeyDown,
+    isCtrlPressed = keyEvent.isCtrlPressed,
+    isAltPressed = keyEvent.isAltPressed,
+    isShiftPressed = keyEvent.isShiftPressed,
+    isMetaPressed = keyEvent.isMetaPressed,
+    state = state,
+    hasLocalModalOpen = hasLocalModalOpen,
+    onExecuteCommand = onExecuteCommand,
+)
+
 @Composable
 private fun EditorFindReplaceBar(
     state: WorkspaceUiState,
     canReplace: Boolean,
+    hasModalOpen: Boolean = false,
     onQueryChange: (String) -> Unit,
     onReplaceQueryChange: (String) -> Unit,
     onToggleCaseSensitive: () -> Unit,
@@ -1880,6 +1937,7 @@ private fun EditorFindReplaceBar(
     onReplaceCurrent: () -> Unit,
     onReplaceAll: () -> Unit,
     onClose: () -> Unit,
+    onExecuteCommand: (String) -> Unit = {},
 ) {
     val colors = LocalTypicaColors.current
     val findFocusRequester = remember { FocusRequester() }
@@ -1898,7 +1956,15 @@ private fun EditorFindReplaceBar(
         shape = RoundedCornerShape(10.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, colors.border, RoundedCornerShape(10.dp)),
+            .border(1.dp, colors.border, RoundedCornerShape(10.dp))
+            .onPreviewKeyEvent { keyEvent ->
+                handleEditorFindBarEmacsIsearchKeyEvent(
+                    keyEvent = keyEvent,
+                    state = state,
+                    hasLocalModalOpen = hasModalOpen,
+                    onExecuteCommand = onExecuteCommand,
+                )
+            },
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),

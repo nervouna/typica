@@ -6147,6 +6147,8 @@ class TypicaWorkspaceState(
                     }
                 }
             }
+            "emacs.isearch_forward" -> handleEmacsIsearch(forward = true)
+            "emacs.isearch_backward" -> handleEmacsIsearch(forward = false)
             "editor.replace" -> {
                 val current = _uiState.value
                 val detail = current.selectedItemDetail
@@ -6194,6 +6196,25 @@ class TypicaWorkspaceState(
             "sync.trigger" -> triggerSyncAsync()
         }
         closeCommandPalette()
+    }
+
+    private fun handleEmacsIsearch(forward: Boolean) {
+        val current = _uiState.value
+        val detail = current.selectedItemDetail
+        if (detail == null || current.editorDraft.isLocked || !supportsEditorFind(detail.item.kind)) {
+            closeEditorFind()
+            focusWorkspaceSearch()
+            return
+        }
+        if (!current.isEditorFindVisible || current.editorFindQuery.isEmpty()) {
+            openEditorFind(includeReplace = false)
+            return
+        }
+        if (forward) {
+            findNextEditorMatch()
+        } else {
+            findPreviousEditorMatch()
+        }
     }
 
     private fun focusWorkspaceSearch() {

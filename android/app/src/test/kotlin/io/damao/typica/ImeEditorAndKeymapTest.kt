@@ -856,4 +856,59 @@ class ImeEditorAndKeymapTest {
             bridge.close()
         }
     }
+
+    @Test
+    fun emacsIsearchShortcutsForwardViaKeymapDispatcherWhileChordSaveRemainsIntact() {
+        val bridge = AndroidKeymapBridge(FfiKeymapMode.EMACS)
+        val forwarded = mutableListOf<String>()
+        val initialBuffer = TextBufferState(text = "alpha beta alpha", cursor = 3)
+        try {
+            val forwardRes = bridge.processKey(HardwareKeyInput("s", ctrl = true), hasActiveComposition = false)
+            assertTrue(forwardRes.consumed)
+            assertEquals(listOf("emacs.isearch_forward"), forwardRes.commands)
+            val afterForward = KeymapInvocationDispatcher.dispatch(
+                initialState = initialBuffer,
+                result = forwardRes,
+                onExecuteCommand = { forwarded.add(it) },
+            )
+            assertEquals(initialBuffer, afterForward)
+
+            val backwardRes = bridge.processKey(HardwareKeyInput("r", ctrl = true), hasActiveComposition = false)
+            assertTrue(backwardRes.consumed)
+            assertEquals(listOf("emacs.isearch_backward"), backwardRes.commands)
+            val afterBackward = KeymapInvocationDispatcher.dispatch(
+                initialState = initialBuffer,
+                result = backwardRes,
+                onExecuteCommand = { forwarded.add(it) },
+            )
+            assertEquals(initialBuffer, afterBackward)
+
+            val chordPrefix = bridge.processKey(HardwareKeyInput("x", ctrl = true), hasActiveComposition = false)
+            assertTrue(chordPrefix.consumed)
+            assertNotNull(chordPrefix.pendingHint)
+            val afterPrefix = KeymapInvocationDispatcher.dispatch(
+                initialState = initialBuffer,
+                result = chordPrefix,
+                onExecuteCommand = { forwarded.add(it) },
+            )
+            assertEquals(initialBuffer, afterPrefix)
+
+            val chordSave = bridge.processKey(HardwareKeyInput("s", ctrl = true), hasActiveComposition = false)
+            assertTrue(chordSave.consumed)
+            assertEquals(listOf("emacs.save_buffer"), chordSave.commands)
+            val afterSave = KeymapInvocationDispatcher.dispatch(
+                initialState = initialBuffer,
+                result = chordSave,
+                onExecuteCommand = { forwarded.add(it) },
+            )
+            assertEquals(initialBuffer, afterSave)
+
+            assertEquals(
+                listOf("emacs.isearch_forward", "emacs.isearch_backward", "emacs.save_buffer"),
+                forwarded,
+            )
+        } finally {
+            bridge.close()
+        }
+    }
 }

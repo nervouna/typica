@@ -720,4 +720,160 @@ class TypicaWorkspaceStateTest {
             }
         }
     }
+
+    @Test
+    fun emacsIsearchCommandsOpenFindBarAdvanceMatchesAndEnforceGuards() {
+        val blobsDir = tempFolder.newFolder("blobs-emacs-isearch").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            TypicaWorkspaceState(repo).use { state ->
+                state.bootstrapColdStart()
+
+                val expectedIds = listOf("emacs.isearch_forward", "emacs.isearch_backward")
+                val catalogIds = state.uiState.value.commands.map { it.id }.toSet()
+                for (id in expectedIds) {
+                    assertTrue("Missing command $id", id in catalogIds)
+                    state.updateCommandPaletteQuery(id)
+                    assertTrue(
+                        "Command palette missing $id",
+                        state.filteredCommands().any { it.id == id },
+                    )
+                }
+                state.updateCommandPaletteQuery("")
+
+                state.dispatchCommand("emacs.isearch_forward")
+                assertFalse(state.uiState.value.isEditorFindVisible)
+                assertTrue(state.uiState.value.isSearchFocused)
+                assertEquals(0L, state.uiState.value.editorFindFocusNonce)
+
+                state.dispatchCommand("emacs.isearch_backward")
+                assertFalse(state.uiState.value.isEditorFindVisible)
+                assertTrue(state.uiState.value.isSearchFocused)
+                assertEquals(0L, state.uiState.value.editorFindFocusNonce)
+
+                val sha = repo.registerLocalBlob("image/png", byteArrayOf(1, 2, 3), pinned = true)
+                val imageDetail = repo.createItemWithBlob(
+                    title = "Isearch Diagram",
+                    content = "{\"caption\":\"alpha\"}",
+                    kind = FfiItemKind.IMAGE,
+                    blobSha256 = sha,
+                    mimeType = "image/png",
+                )
+                state.selectItem(imageDetail.item.id)
+                state.dispatchCommand("emacs.isearch_forward")
+                assertFalse(state.uiState.value.isEditorFindVisible)
+                assertTrue(state.uiState.value.isSearchFocused)
+
+                state.setupVault("correct horse battery staple")
+                val vaultFolder = state.createFolder("Vault", isVault = true)
+                requireNotNull(vaultFolder)
+                val secretNote = state.createNote(
+                    title = "Locked Isearch Note",
+                    content = "alpha secret alpha",
+                    folderId = vaultFolder.id,
+                    encrypt = true,
+                )
+                requireNotNull(secretNote)
+
+                val note = state.createNote(
+                    title = "Emacs Isearch Spec",
+                    content = "Alpha beta alpha BETA\nalpha end",
+                )
+                requireNotNull(note)
+                state.selectItem(note.item.id)
+
+                state.dispatchCommand("emacs.isearch_forward")
+                assertTrue(state.uiState.value.isEditorFindVisible)
+                assertFalse(state.uiState.value.isEditorReplaceVisible)
+                assertFalse(state.uiState.value.isSearchFocused)
+                val nonceOpenForward = state.uiState.value.editorFindFocusNonce
+                assertTrue(nonceOpenForward > 0L)
+
+                state.dispatchCommand("emacs.isearch_backward")
+                assertTrue(state.uiState.value.isEditorFindVisible)
+                assertFalse(state.uiState.value.isEditorReplaceVisible)
+                val nonceRefocusEmpty = state.uiState.value.editorFindFocusNonce
+                assertTrue(nonceRefocusEmpty > nonceOpenForward)
+
+                state.updateEditorFindQuery("alpha")
+                assertEquals(nonceRefocusEmpty, state.uiState.value.editorFindFocusNonce)
+                assertEquals(3, state.uiState.value.editorFindMatchCount)
+                assertEquals(0, state.uiState.value.editorFindActiveMatchIndex)
+                assertEquals(0, state.uiState.value.editorDraft.selectionStart)
+                assertEquals(5, state.uiState.value.editorDraft.selectionEnd)
+
+                state.dispatchCommand("emacs.isearch_forward")
+                assertEquals(nonceRefocusEmpty, state.uiState.value.editorFindFocusNonce)
+                assertEquals(1, state.uiState.value.editorFindActiveMatchIndex)
+                assertEquals(11, state.uiState.value.editorDraft.selectionStart)
+                assertEquals(16, state.uiState.value.editorDraft.selectionEnd)
+
+                state.dispatchCommand("emacs.isearch_forward")
+                assertEquals(nonceRefocusEmpty, state.uiState.value.editorFindFocusNonce)
+                assertEquals(2, state.uiState.value.editorFindActiveMatchIndex)
+                assertEquals(22, state.uiState.value.editorDraft.selectionStart)
+                assertEquals(27, state.uiState.value.editorDraft.selectionEnd)
+
+                state.dispatchCommand("emacs.isearch_forward")
+                assertEquals(nonceRefocusEmpty, state.uiState.value.editorFindFocusNonce)
+                assertEquals(0, state.uiState.value.editorFindActiveMatchIndex)
+                assertEquals(0, state.uiState.value.editorDraft.selectionStart)
+                assertEquals(5, state.uiState.value.editorDraft.selectionEnd)
+
+                state.dispatchCommand("emacs.isearch_backward")
+                assertEquals(nonceRefocusEmpty, state.uiState.value.editorFindFocusNonce)
+                assertEquals(2, state.uiState.value.editorFindActiveMatchIndex)
+                assertEquals(22, state.uiState.value.editorDraft.selectionStart)
+                assertEquals(27, state.uiState.value.editorDraft.selectionEnd)
+
+                state.dispatchCommand("emacs.isearch_backward")
+                assertEquals(nonceRefocusEmpty, state.uiState.value.editorFindFocusNonce)
+                assertEquals(1, state.uiState.value.editorFindActiveMatchIndex)
+                assertEquals(11, state.uiState.value.editorDraft.selectionStart)
+                assertEquals(16, state.uiState.value.editorDraft.selectionEnd)
+
+                state.closeEditorFind()
+                assertFalse(state.uiState.value.isEditorFindVisible)
+                assertEquals("alpha", state.uiState.value.editorFindQuery)
+
+                state.dispatchCommand("emacs.isearch_backward")
+                assertTrue(state.uiState.value.isEditorFindVisible)
+                assertFalse(state.uiState.value.isEditorReplaceVisible)
+                val nonceReopenBackward = state.uiState.value.editorFindFocusNonce
+                assertTrue(nonceReopenBackward > nonceRefocusEmpty)
+                assertEquals(1, state.uiState.value.editorFindActiveMatchIndex)
+
+                state.dispatchCommand("emacs.isearch_backward")
+                assertEquals(nonceReopenBackward, state.uiState.value.editorFindFocusNonce)
+                assertEquals(0, state.uiState.value.editorFindActiveMatchIndex)
+
+                state.updateEditorFindQuery("")
+                state.closeEditorFind()
+                state.dispatchCommand("emacs.isearch_backward")
+                assertTrue(state.uiState.value.isEditorFindVisible)
+                val nonceOpenBackward = state.uiState.value.editorFindFocusNonce
+                assertTrue(nonceOpenBackward > nonceReopenBackward)
+
+                state.selectItem(secretNote.item.id)
+                state.dispatchCommand("app.lock_vault")
+                assertTrue(state.uiState.value.editorDraft.isLocked)
+                state.dispatchCommand("emacs.isearch_forward")
+                assertFalse(state.uiState.value.isEditorFindVisible)
+                assertTrue(state.uiState.value.isSearchFocused)
+                assertEquals(nonceOpenBackward, state.uiState.value.editorFindFocusNonce)
+
+                state.selectItem(note.item.id)
+                state.setLocalPin("4321")
+                state.lockApp()
+                state.dispatchCommand("emacs.isearch_forward")
+                assertFalse(state.uiState.value.isEditorFindVisible)
+                assertFalse(state.uiState.value.isSearchFocused)
+                assertEquals(nonceOpenBackward, state.uiState.value.editorFindFocusNonce)
+
+                state.dispatchCommand("emacs.isearch_backward")
+                assertFalse(state.uiState.value.isEditorFindVisible)
+                assertFalse(state.uiState.value.isSearchFocused)
+                assertEquals(nonceOpenBackward, state.uiState.value.editorFindFocusNonce)
+            }
+        }
+    }
 }
