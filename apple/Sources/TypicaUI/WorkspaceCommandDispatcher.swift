@@ -449,6 +449,32 @@ public struct WorkspaceCommandDispatcher {
         }
     }
 
+    private func handleVimSearchPrompt(direction: VimSearchDirection) {
+        layout.vimSearchDirection = direction
+        if activeFindableItem != nil {
+            layout.openEditorFind(includeReplace: false)
+        } else {
+            layout.closeEditorFind()
+            layout.isSearchFocused = true
+        }
+    }
+
+    private func handleVimSearchStep(reverse: Bool) {
+        guard activeFindableItem != nil else {
+            return
+        }
+        if layout.editorFindQuery.isEmpty {
+            layout.openEditorFind(includeReplace: false)
+            return
+        }
+        let moveForward = (layout.vimSearchDirection == .forward) != reverse
+        if moveForward {
+            _ = layout.findNextEditorMatch()
+        } else {
+            _ = layout.findPreviousEditorMatch()
+        }
+    }
+
     public func execute(commandId: String) {
         guard !store.isAppLocked else {
             return
@@ -488,7 +514,7 @@ public struct WorkspaceCommandDispatcher {
             _ = cycleTab(forward: false)
         case "nav.close_tab", "emacs.kill_buffer":
             _ = closeTab()
-        case "nav.quick_open", "nav.search":
+        case "nav.quick_open", "nav.search", "emacs.find_file":
             layout.isSearchFocused = true
         case "editor.find":
             if activeFindableItem != nil {
@@ -517,6 +543,14 @@ public struct WorkspaceCommandDispatcher {
             handleEmacsIsearch(forward: true)
         case "emacs.isearch_backward":
             handleEmacsIsearch(forward: false)
+        case "vim.search_forward":
+            handleVimSearchPrompt(direction: .forward)
+        case "vim.search_backward":
+            handleVimSearchPrompt(direction: .backward)
+        case "vim.search_next":
+            handleVimSearchStep(reverse: false)
+        case "vim.search_prev":
+            handleVimSearchStep(reverse: true)
         case "editor.replace":
             if activeFindableItem != nil {
                 if !layout.isEditorFindPresented {

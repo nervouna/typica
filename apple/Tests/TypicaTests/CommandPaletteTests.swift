@@ -17,6 +17,11 @@ final class CommandPaletteTests: XCTestCase {
         XCTAssertTrue(ids.contains("emacs.kill_line"))
         XCTAssertTrue(ids.contains("emacs.isearch_forward"))
         XCTAssertTrue(ids.contains("emacs.isearch_backward"))
+        XCTAssertTrue(ids.contains("emacs.find_file"))
+        XCTAssertTrue(ids.contains("vim.search_forward"))
+        XCTAssertTrue(ids.contains("vim.search_backward"))
+        XCTAssertTrue(ids.contains("vim.search_next"))
+        XCTAssertTrue(ids.contains("vim.search_prev"))
     }
 
     func testCommandPaletteFilteringAndRanking() {
@@ -28,6 +33,19 @@ final class CommandPaletteTests: XCTestCase {
         let isearchMatches = CommandPaletteFilter.filter(commands: commands, query: "isearch")
         XCTAssertTrue(isearchMatches.contains(where: { $0.id == "emacs.isearch_forward" }))
         XCTAssertTrue(isearchMatches.contains(where: { $0.id == "emacs.isearch_backward" }))
+
+        let findFileMatches = CommandPaletteFilter.filter(commands: commands, query: "emacs.find_file")
+        XCTAssertEqual(findFileMatches.first?.id, "emacs.find_file")
+
+        for vimSearchId in [
+            "vim.search_forward",
+            "vim.search_backward",
+            "vim.search_next",
+            "vim.search_prev",
+        ] {
+            let matches = CommandPaletteFilter.filter(commands: commands, query: vimSearchId)
+            XCTAssertEqual(matches.first?.id, vimSearchId)
+        }
 
         let sidebarMatches = CommandPaletteFilter.filter(commands: commands, query: "toggle sidebar")
         XCTAssertEqual(sidebarMatches.first?.id, "nav.toggle_sidebar")

@@ -47,6 +47,11 @@ public enum WorkspaceSplitOrientation: String, Equatable, Sendable {
     case vertical
 }
 
+public enum VimSearchDirection: String, Equatable, Sendable {
+    case forward
+    case backward
+}
+
 public struct SplitPaneEditorState: Equatable, Sendable {
     public var itemId: String?
     public var selectionStart: Int
@@ -117,6 +122,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
     public private(set) var editorFindActiveMatchRange: NSRange?
     public private(set) var editorFindRevealToken: Int = 0
     public private(set) var editorFindFocusToken: Int = 0
+    public var vimSearchDirection: VimSearchDirection = .forward
     public var isInspectorPresented: Bool = false
     public var isCommandPalettePresented: Bool = false
     public var isSettingsPresented: Bool = false
@@ -1468,6 +1474,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         focusedPane = nil
         isEditorFocused = false
         isSearchFocused = false
+        vimSearchDirection = .forward
         openTabItemIds = []
         tabTitlesByItemId = [:]
         navigationBackStack = []

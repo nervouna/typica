@@ -206,7 +206,13 @@ public final class TypicaCommandExecutor {
         let commandId = invocation.commandId
 
         if isWorkspaceOrExternalCommand(commandId) {
-            onWorkspaceCommand(commandId)
+            if commandId == "vim.search_next" || commandId == "vim.search_prev" {
+                for _ in 0..<count {
+                    onWorkspaceCommand(commandId)
+                }
+            } else {
+                onWorkspaceCommand(commandId)
+            }
             return
         }
 
