@@ -9,6 +9,10 @@ import io.damao.typica.state.TypicaWorkspaceState
 import io.damao.typica.state.WindowGeometry
 import io.damao.typica.ui.handleWorkspaceShortcutKey
 import io.damao.typica.ui.resolveRenderedSplitOrientation
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -18,7 +22,10 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import uniffi.typica_ffi.FfiKeymapMode
+import uniffi.typica_ffi.FfiWatchReport
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class WorkspaceTabsAndSplitPaneTest {
 
@@ -490,6 +497,171 @@ class WorkspaceTabsAndSplitPaneTest {
                 assertEquals(emptyList<String>(), state.uiState.value.openTabItemIds)
                 assertEquals(SplitPaneOrientation.NONE, state.uiState.value.splitPaneOrientation)
                 assertNull(state.uiState.value.selectedItemId)
+            }
+        }
+    }
+
+    @Test
+    fun refreshFromStoragePreservesConcurrentTabAndSplitPaneChangesAndPrunesDeletedItems() = runBlocking {
+        val blobsDir = tempFolder.newFolder("blobs-concurrent-refresh").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            var phase = 0
+            lateinit var itemAId: String
+            lateinit var itemDeletedId: String
+            var itemARev = 0uL
+            TypicaWorkspaceState(
+                repository = repo,
+                watchExecutor = { _, _, _ ->
+                    when (phase) {
+                        1 -> {
+                            repo.deleteItem(itemDeletedId, permanent = true)
+                            repo.patchItem(
+                                id = itemAId,
+                                baseRevision = itemARev,
+                                title = "Alpha Synced",
+                            )
+                        }
+                        4 -> {
+                            repo.deleteItem(itemAId, permanent = true)
+                        }
+                    }
+                    FfiWatchReport(
+                        eventsReceived = 1uL,
+                        pullsRun = 1uL,
+                        pushesRun = 0uL,
+                        reconnects = 0uL,
+                        lastSyncedSeq = phase.toULong(),
+                        stopReason = "max_events",
+                    )
+                },
+            ).use { state ->
+                state.bootstrapColdStart()
+                state.configureSync("http://127.0.0.1:1", "test-token")
+
+                val itemA = requireNotNull(state.createNote(title = "Alpha", content = "Body A"))
+                val itemB = requireNotNull(state.createNote(title = "Beta", content = "Body B"))
+                val itemDeleted = requireNotNull(state.createNote(title = "Deleted", content = "Body Del"))
+                val itemD = requireNotNull(state.createNote(title = "Delta", content = "Body D"))
+                itemAId = itemA.item.id
+                itemARev = itemA.item.revision
+                itemDeletedId = itemDeleted.item.id
+
+                assertTrue(state.closeTab(itemD.item.id))
+                assertTrue(state.selectTab(itemA.item.id))
+                assertEquals(listOf(itemA.item.id, itemB.item.id, itemDeleted.item.id), state.uiState.value.openTabItemIds)
+
+                phase = 1
+                val refreshPaused1 = CountDownLatch(1)
+                val allowRefreshCommit1 = CountDownLatch(1)
+                state.beforeRefreshStorageApplyHook = {
+                    refreshPaused1.countDown()
+                    assertTrue(allowRefreshCommit1.await(5, TimeUnit.SECONDS))
+                }
+                val watchJob1 = async(Dispatchers.IO) {
+                    state.watchSyncOnce(maxEvents = 1uL, timeoutSecs = 1uL, pullOnly = true)
+                }
+                try {
+                    assertTrue(refreshPaused1.await(5, TimeUnit.SECONDS))
+                    assertTrue(state.closeTab(itemB.item.id))
+                    assertTrue(state.selectTab(itemD.item.id))
+                    assertEquals(listOf(itemA.item.id, itemDeleted.item.id, itemD.item.id), state.uiState.value.openTabItemIds)
+                    assertEquals(itemD.item.id, state.uiState.value.selectedItemId)
+                } finally {
+                    state.beforeRefreshStorageApplyHook = null
+                    allowRefreshCommit1.countDown()
+                }
+                assertNotNull(withTimeout(5_000L) { watchJob1.await() })
+
+                val uiAfterPhase1 = state.uiState.value
+                assertEquals(listOf(itemA.item.id, itemD.item.id), uiAfterPhase1.openTabItemIds)
+                assertEquals(itemD.item.id, uiAfterPhase1.selectedItemId)
+                assertEquals("Alpha Synced", uiAfterPhase1.tabTitle(itemA.item.id))
+                assertEquals("Delta", uiAfterPhase1.tabTitle(itemD.item.id))
+                assertFalse(itemB.item.id in uiAfterPhase1.tabTitlesByItemId)
+                assertFalse(itemDeleted.item.id in uiAfterPhase1.tabTitlesByItemId)
+                assertEquals(SplitPaneOrientation.NONE, uiAfterPhase1.splitPaneOrientation)
+
+                phase = 2
+                val refreshPaused2 = CountDownLatch(1)
+                val allowRefreshCommit2 = CountDownLatch(1)
+                state.beforeRefreshStorageApplyHook = {
+                    refreshPaused2.countDown()
+                    assertTrue(allowRefreshCommit2.await(5, TimeUnit.SECONDS))
+                }
+                val watchJob2 = async(Dispatchers.IO) {
+                    state.watchSyncOnce(maxEvents = 1uL, timeoutSecs = 1uL, pullOnly = true)
+                }
+                try {
+                    assertTrue(refreshPaused2.await(5, TimeUnit.SECONDS))
+                    assertTrue(state.splitWindow(SplitPaneOrientation.RIGHT))
+                    assertTrue(state.otherWindow())
+                    assertTrue(state.selectTab(itemA.item.id))
+                    assertEquals(SplitPaneOrientation.RIGHT, state.uiState.value.splitPaneOrientation)
+                    assertEquals(1, state.uiState.value.activeSplitPaneIndex)
+                    assertEquals(itemA.item.id, state.uiState.value.selectedItemId)
+                    assertEquals(itemD.item.id, state.uiState.value.secondaryPaneItemId)
+                } finally {
+                    state.beforeRefreshStorageApplyHook = null
+                    allowRefreshCommit2.countDown()
+                }
+                assertNotNull(withTimeout(5_000L) { watchJob2.await() })
+
+                val uiAfterPhase2 = state.uiState.value
+                assertEquals(listOf(itemA.item.id, itemD.item.id), uiAfterPhase2.openTabItemIds)
+                assertEquals(itemA.item.id, uiAfterPhase2.selectedItemId)
+                assertEquals(SplitPaneOrientation.RIGHT, uiAfterPhase2.splitPaneOrientation)
+                assertEquals(1, uiAfterPhase2.activeSplitPaneIndex)
+                assertEquals(itemD.item.id, uiAfterPhase2.secondaryPaneItemId)
+                assertEquals(itemD.item.id, uiAfterPhase2.secondaryPaneDetail?.item?.id)
+
+                phase = 3
+                val refreshPaused3 = CountDownLatch(1)
+                val allowRefreshCommit3 = CountDownLatch(1)
+                state.beforeRefreshStorageApplyHook = {
+                    refreshPaused3.countDown()
+                    assertTrue(allowRefreshCommit3.await(5, TimeUnit.SECONDS))
+                }
+                val watchJob3 = async(Dispatchers.IO) {
+                    state.watchSyncOnce(maxEvents = 1uL, timeoutSecs = 1uL, pullOnly = true)
+                }
+                try {
+                    assertTrue(refreshPaused3.await(5, TimeUnit.SECONDS))
+                    assertTrue(state.deleteOtherWindows())
+                    assertEquals(SplitPaneOrientation.NONE, state.uiState.value.splitPaneOrientation)
+                } finally {
+                    state.beforeRefreshStorageApplyHook = null
+                    allowRefreshCommit3.countDown()
+                }
+                assertNotNull(withTimeout(5_000L) { watchJob3.await() })
+
+                val uiAfterPhase3 = state.uiState.value
+                assertEquals(SplitPaneOrientation.NONE, uiAfterPhase3.splitPaneOrientation)
+                assertEquals(0, uiAfterPhase3.activeSplitPaneIndex)
+                assertNull(uiAfterPhase3.secondaryPaneItemId)
+                assertNull(uiAfterPhase3.secondaryPaneDetail)
+                assertEquals(listOf(itemA.item.id, itemD.item.id), uiAfterPhase3.openTabItemIds)
+
+                assertTrue(state.selectTab(itemD.item.id))
+                assertTrue(state.splitWindow(SplitPaneOrientation.BELOW))
+                assertTrue(state.otherWindow())
+                assertTrue(state.selectTab(itemA.item.id))
+                assertTrue(state.otherWindow())
+                assertEquals(itemD.item.id, state.uiState.value.selectedItemId)
+                assertEquals(itemA.item.id, state.uiState.value.secondaryPaneItemId)
+
+                phase = 4
+                assertNotNull(
+                    withTimeout(5_000L) {
+                        state.watchSyncOnce(maxEvents = 1uL, timeoutSecs = 1uL, pullOnly = true)
+                    },
+                )
+                val uiAfterPhase4 = state.uiState.value
+                assertEquals(listOf(itemD.item.id), uiAfterPhase4.openTabItemIds)
+                assertEquals(itemD.item.id, uiAfterPhase4.selectedItemId)
+                assertEquals(SplitPaneOrientation.NONE, uiAfterPhase4.splitPaneOrientation)
+                assertEquals(0, uiAfterPhase4.activeSplitPaneIndex)
+                assertNull(uiAfterPhase4.secondaryPaneItemId)
+                assertNull(uiAfterPhase4.secondaryPaneDetail)
             }
         }
     }

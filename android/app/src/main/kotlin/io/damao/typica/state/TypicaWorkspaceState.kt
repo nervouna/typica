@@ -398,6 +398,8 @@ class TypicaWorkspaceState(
     private var retainedPendingExportRequest: PendingExportRequest? = null
     private val activeExportWrites = linkedMapOf<ExportWriteKey, ActiveExportWrite>()
     private var completedSafExportRequest: PendingExportRequest? = null
+    @Volatile
+    internal var beforeRefreshStorageApplyHook: (() -> Unit)? = null
 
     private fun rejectIfVaultRotating(): Boolean {
         if (!vaultRotationInProgress.get()) {
@@ -7574,28 +7576,20 @@ class TypicaWorkspaceState(
             val customThemes = runCatching { repository.loadCustomThemes() }.getOrDefault(emptyList())
             val cachedConfigs = runCatching { repository.listCachedConfigs() }.getOrDefault(emptyList())
             val cachedPolicy = runCatching { repository.getCachedAiGlobalEnabled() }.getOrNull()
-            val validOpenTabs = mutableListOf<String>()
-            val refreshedTabTitles = current.tabTitlesByItemId.toMutableMap()
-            val prunedTabIds = mutableSetOf<String>()
+            val preloadedItemDetails = mutableMapOf<String, FfiItemDetail?>()
+            if (selectedId != null) {
+                preloadedItemDetails[selectedId] = refreshedDetail
+            }
             for (tabId in current.openTabItemIds) {
-                val tabDetail = runCatching { repository.getItem(tabId) }.getOrNull()
-                if (isItemSelectable(tabDetail, current.trashOnly)) {
-                    validOpenTabs.add(tabId)
-                    if (tabDetail != null && !tabDetail.item.decryptionLocked) {
-                        refreshedTabTitles[tabId] = tabDetail.item.title
-                    } else {
-                        refreshedTabTitles.remove(tabId)
-                    }
-                } else {
-                    prunedTabIds.add(tabId)
-                    refreshedTabTitles.remove(tabId)
+                preloadedItemDetails.getOrPut(tabId) {
+                    runCatching { repository.getItem(tabId) }.getOrNull()
                 }
             }
-            val secondaryId = current.secondaryPaneItemId
-            val secondaryDetail = secondaryId?.let { runCatching { repository.getItem(it) }.getOrNull() }
-            val activeDisappeared = selectedId != null && !isItemSelectable(refreshedDetail, current.trashOnly)
-            val secondaryDisappeared = secondaryId != null && !isItemSelectable(secondaryDetail, current.trashOnly)
-            val collapseSplitOnSync = activeDisappeared || secondaryDisappeared
+            current.secondaryPaneItemId?.let { secondaryId ->
+                preloadedItemDetails.getOrPut(secondaryId) {
+                    runCatching { repository.getItem(secondaryId) }.getOrNull()
+                }
+            }
             val resolvedKeymapMode = repository.resolveConfiguredKeymapMode(snap.keymapMode)
             val keymapModeEntry = runCatching { repository.getCachedConfig(TypicaRepository.KEYMAP_MODE_REMOTE_CONFIG_KEY) }.getOrNull()
             val keymapOverridesEntry = resolveKeymapOverridesEntryForApproval()
@@ -7607,6 +7601,7 @@ class TypicaWorkspaceState(
             var appliedKeymapMode = resolvedKeymapMode
             var appliedKeymapOverrides = evaluatedOverrides?.activeOverridesJson
             var appliedLocallyApproved = evaluatedOverrides?.isLocallyApproved ?: false
+            beforeRefreshStorageApplyHook?.invoke()
             _uiState.update { latest ->
                 if (isClosed.get() || latest.isAppLocked) {
                     return@update if (clearSyncing) latest.copy(isSyncing = false) else latest
@@ -7621,6 +7616,52 @@ class TypicaWorkspaceState(
                     latest.editorDraft.itemId == selectedId &&
                     latest.editorDraft.baseRevision == current.editorDraft.baseRevision &&
                     latest.editorDraft.detailSyncToken == current.editorDraft.detailSyncToken
+                val hasConcurrentTabOrSplitChange = latest.vaultUnlocked != current.vaultUnlocked ||
+                    latest.trashOnly != current.trashOnly ||
+                    latest.selectedItemId != current.selectedItemId ||
+                    latest.openTabItemIds != current.openTabItemIds ||
+                    latest.tabTitlesByItemId != current.tabTitlesByItemId ||
+                    latest.secondaryPaneItemId != current.secondaryPaneItemId ||
+                    latest.splitPaneOrientation != current.splitPaneOrientation ||
+                    latest.activeSplitPaneIndex != current.activeSplitPaneIndex ||
+                    latest.editorDraft.baseRevision != current.editorDraft.baseRevision ||
+                    latest.editorDraft.detailSyncToken != current.editorDraft.detailSyncToken
+                val resolvedDetails = mutableMapOf<String, FfiItemDetail?>()
+                val detailFor: (String) -> FfiItemDetail? = { itemId ->
+                    resolvedDetails.getOrPut(itemId) {
+                        if (!hasConcurrentTabOrSplitChange && itemId in preloadedItemDetails) {
+                            preloadedItemDetails[itemId]
+                        } else {
+                            runCatching { repository.getItem(itemId) }.getOrNull()
+                        }
+                    }
+                }
+                val validOpenTabs = mutableListOf<String>()
+                val refreshedTabTitles = latest.tabTitlesByItemId.toMutableMap()
+                val prunedTabIds = mutableSetOf<String>()
+                for (tabId in latest.openTabItemIds) {
+                    val tabDetail = detailFor(tabId)
+                    if (isItemSelectable(tabDetail, latest.trashOnly)) {
+                        validOpenTabs.add(tabId)
+                        if (tabDetail != null && !tabDetail.item.decryptionLocked) {
+                            refreshedTabTitles[tabId] = tabDetail.item.title
+                        } else {
+                            refreshedTabTitles.remove(tabId)
+                        }
+                    } else {
+                        prunedTabIds.add(tabId)
+                        refreshedTabTitles.remove(tabId)
+                    }
+                }
+                refreshedTabTitles.keys.retainAll(validOpenTabs.toSet())
+                val nextSelectedId = if (canApplyRefreshedNote) refreshedDetail?.item?.id else latest.selectedItemId
+                val nextSelectedDetail = nextSelectedId?.let(detailFor)
+                val latestSecondaryId = latest.secondaryPaneItemId
+                val latestSecondaryDetail = latestSecondaryId?.let(detailFor)
+                val activeDisappeared = nextSelectedId != null && !isItemSelectable(nextSelectedDetail, latest.trashOnly)
+                val secondaryDisappeared = latestSecondaryId != null && !isItemSelectable(latestSecondaryDetail, latest.trashOnly)
+                val collapseSplitOnSync = latest.splitPaneOrientation != SplitPaneOrientation.NONE &&
+                    (activeDisappeared || secondaryDisappeared || nextSelectedId == null || latestSecondaryId == null)
                 appliedKeymapMode = if (latest.isSavingKeymapConfig) latest.keymapMode else resolvedKeymapMode
                 appliedKeymapOverrides = if (latest.isSavingKeymapConfig) {
                     latest.keymapOverridesJson
@@ -7650,7 +7691,7 @@ class TypicaWorkspaceState(
                         latest.searchTotal
                     },
                     isSearchingRemote = if (preserveRemoteHits) true else latest.isSearchingRemote,
-                    selectedItemId = if (canApplyRefreshedNote) refreshedDetail?.item?.id else latest.selectedItemId,
+                    selectedItemId = nextSelectedId,
                     selectedItemDetail = if (canApplyRefreshedNote) refreshedDetail else latest.selectedItemDetail,
                     selectedRevisions = if (selectedId != null && refreshedDetail == null && latest.selectedItemId == selectedId) {
                         emptyList()
@@ -7695,16 +7736,16 @@ class TypicaWorkspaceState(
                     tabTitlesByItemId = refreshedTabTitles,
                     navigationBackStack = trimAdjacentTopHistory(
                         filteringHistorySet(latest.navigationBackStack, prunedTabIds),
-                        if (canApplyRefreshedNote) refreshedDetail?.item?.id else latest.selectedItemId,
+                        nextSelectedId,
                     ),
                     navigationForwardStack = trimAdjacentTopHistory(
                         filteringHistorySet(latest.navigationForwardStack, prunedTabIds),
-                        if (canApplyRefreshedNote) refreshedDetail?.item?.id else latest.selectedItemId,
+                        nextSelectedId,
                     ),
                     splitPaneOrientation = if (collapseSplitOnSync) SplitPaneOrientation.NONE else latest.splitPaneOrientation,
                     activeSplitPaneIndex = if (collapseSplitOnSync) 0 else latest.activeSplitPaneIndex,
                     secondaryPaneItemId = if (collapseSplitOnSync) null else latest.secondaryPaneItemId,
-                    secondaryPaneDetail = if (collapseSplitOnSync) null else secondaryDetail,
+                    secondaryPaneDetail = if (collapseSplitOnSync) null else latestSecondaryDetail,
                     syncError = null,
                 )
             }
@@ -7714,7 +7755,7 @@ class TypicaWorkspaceState(
             if (selectedId != null && !isClosed.get() && !_uiState.value.isAppLocked) {
                 if (refreshedDetail != null && _uiState.value.selectedItemId == selectedId) {
                     launchRevisionsLoad(selectedId)
-                } else if (refreshedDetail == null) {
+                } else if (refreshedDetail == null && _uiState.value.selectedItemId == null) {
                     cancelRevisionsLoad()
                 }
             }
