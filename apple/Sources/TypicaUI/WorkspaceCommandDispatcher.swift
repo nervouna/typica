@@ -433,6 +433,7 @@ public struct WorkspaceCommandDispatcher {
     }
 
     private func handleEmacsIsearch(forward: Bool) {
+        layout.isEditorFindPromptBackward = false
         guard activeFindableItem != nil else {
             layout.closeEditorFind()
             layout.isSearchFocused = true
@@ -452,7 +453,7 @@ public struct WorkspaceCommandDispatcher {
     private func handleVimSearchPrompt(direction: VimSearchDirection) {
         layout.vimSearchDirection = direction
         if activeFindableItem != nil {
-            layout.openEditorFind(includeReplace: false)
+            layout.openEditorFind(includeReplace: false, backward: direction == .backward)
         } else {
             layout.closeEditorFind()
             layout.isSearchFocused = true
@@ -464,7 +465,8 @@ public struct WorkspaceCommandDispatcher {
             return
         }
         if layout.editorFindQuery.isEmpty {
-            layout.openEditorFind(includeReplace: false)
+            let backward = (layout.vimSearchDirection == .forward) == reverse
+            layout.openEditorFind(includeReplace: false, backward: backward)
             return
         }
         let moveForward = (layout.vimSearchDirection == .forward) != reverse

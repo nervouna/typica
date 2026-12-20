@@ -109,6 +109,16 @@ public struct TypicaWorkspaceView: View {
         return true
     }
 
+    @discardableResult
+    public static func dispatchEditorFindSubmit(
+        isBackwardPrompt: Bool,
+        dispatcher: WorkspaceCommandDispatcher
+    ) -> String {
+        let commandId = isBackwardPrompt ? "vim.search_next" : "editor.find_next"
+        dispatcher.execute(commandId: commandId)
+        return commandId
+    }
+
     private static func normalizeControlShortcutCharacter(
         _ character: Character,
         fallbackCharacters: String
@@ -1903,7 +1913,10 @@ public struct TypicaWorkspaceView: View {
                 .textFieldStyle(.roundedBorder)
                 .focused($isEditorFindFieldFocused)
                 .onSubmit {
-                    dispatcher.execute(commandId: "editor.find_next")
+                    _ = Self.dispatchEditorFindSubmit(
+                        isBackwardPrompt: layout.isEditorFindPromptBackward,
+                        dispatcher: dispatcher
+                    )
                 }
 
                 Text(editorFindMatchBadgeText)
