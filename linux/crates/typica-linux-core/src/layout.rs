@@ -625,6 +625,7 @@ pub struct EditorFindReplaceState {
     pub replacement: String,
     pub case_sensitive: bool,
     pub vim_search_direction: VimSearchDirection,
+    pub initial_direction: VimSearchDirection,
     pub matches: Vec<EditorMatchRange>,
     pub active_match_index: Option<usize>,
     pub active_match_range: Option<EditorMatchRange>,
@@ -636,11 +637,13 @@ impl EditorFindReplaceState {
         if close_bar {
             self.visible = false;
             self.replace_visible = false;
+            self.initial_direction = VimSearchDirection::Forward;
         }
         if clear_queries {
             self.query.zeroize();
             self.replacement.zeroize();
             self.vim_search_direction = VimSearchDirection::Forward;
+            self.initial_direction = VimSearchDirection::Forward;
         }
         self.matches.clear();
         self.active_match_index = None;
@@ -1131,6 +1134,7 @@ impl AdaptiveLayoutState {
     pub fn close_editor_find(&mut self) {
         self.find_replace.visible = false;
         self.find_replace.replace_visible = false;
+        self.find_replace.initial_direction = VimSearchDirection::Forward;
     }
 
     pub fn update_editor_find_query(&mut self, query: &str) {
@@ -1164,10 +1168,16 @@ impl AdaptiveLayoutState {
             self.find_replace.active_match_range = None;
             return;
         }
+        let direction = if sync_selection {
+            self.find_replace.initial_direction
+        } else {
+            VimSearchDirection::Forward
+        };
         let chosen = Self::resolve_active_match_index(
             &self.find_replace.matches,
             self.editor_cursor_offset,
             self.editor_selection_len,
+            direction,
         );
         let range = self.find_replace.matches[chosen];
         self.find_replace.active_match_index = Some(chosen);
@@ -1349,6 +1359,7 @@ impl AdaptiveLayoutState {
                 &self.find_replace.matches,
                 self.editor_cursor_offset,
                 self.editor_selection_len,
+                VimSearchDirection::Forward,
             )
         };
         let target = self.find_replace.matches[target_idx];
@@ -1468,16 +1479,23 @@ impl AdaptiveLayoutState {
         matches: &[EditorMatchRange],
         cursor_char: usize,
         selection_len: usize,
+        direction: VimSearchDirection,
     ) -> usize {
         if let Some(exact) = matches.iter().position(|m| {
             m.char_start == cursor_char && (m.char_end - m.char_start) == selection_len
         }) {
             return exact;
         }
-        if let Some(forward) = matches.iter().position(|m| m.char_start >= cursor_char) {
-            return forward;
+        match direction {
+            VimSearchDirection::Forward => matches
+                .iter()
+                .position(|m| m.char_start >= cursor_char)
+                .unwrap_or(0),
+            VimSearchDirection::Backward => matches
+                .iter()
+                .rposition(|m| m.char_start <= cursor_char)
+                .unwrap_or(matches.len().saturating_sub(1)),
         }
-        0
     }
 
     pub fn resolve_mode(width: f64) -> LayoutMode {

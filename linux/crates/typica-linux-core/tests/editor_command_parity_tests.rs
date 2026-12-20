@@ -1103,6 +1103,116 @@ fn vim_search_direction_tracking_next_prev_inversion_count_and_discovery() {
 }
 
 #[test]
+fn vim_search_backward_initial_query_selects_preceding_and_wraps_and_resets_for_editor_find() {
+    let (_dir, mut ws) = make_workspace();
+    let note = ws
+        .create_item(LinuxItemCreate {
+            title: "Initial Direction Note".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("lead alpha middle alpha tail".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: false,
+        })
+        .expect("create note");
+    ws.select_item(Some(&note.item.id)).expect("select note");
+
+    ws.layout_mut().editor_cursor_offset = 14;
+    ws.layout_mut().editor_selection_len = 0;
+    assert!(
+        ws.dispatch_command(CommandId::VimSearchBackward)
+            .expect("open ? search")
+    );
+    assert_eq!(
+        ws.layout().find_replace.initial_direction,
+        VimSearchDirection::Backward
+    );
+    ws.layout_mut().update_editor_find_query("alpha");
+    assert_eq!(ws.layout().find_replace.matches.len(), 2);
+    assert_eq!(ws.layout().find_replace.active_match_index, Some(0));
+    assert_eq!(ws.layout().editor_cursor_offset, 5);
+    assert_eq!(ws.layout().editor_selection_len, 5);
+
+    ws.layout_mut().update_editor_find_query("");
+    ws.layout_mut().editor_cursor_offset = 2;
+    ws.layout_mut().editor_selection_len = 0;
+    assert!(
+        ws.dispatch_command(CommandId::VimSearchBackward)
+            .expect("reopen ? before first match")
+    );
+    ws.layout_mut().update_editor_find_query("alpha");
+    assert_eq!(ws.layout().find_replace.active_match_index, Some(1));
+    assert_eq!(ws.layout().editor_cursor_offset, 18);
+    assert_eq!(ws.layout().editor_selection_len, 5);
+
+    ws.layout_mut().close_editor_find();
+    assert_eq!(
+        ws.layout().find_replace.initial_direction,
+        VimSearchDirection::Forward
+    );
+    assert_eq!(
+        ws.layout().find_replace.vim_search_direction,
+        VimSearchDirection::Backward
+    );
+
+    ws.layout_mut().update_editor_find_query("");
+    ws.layout_mut().editor_cursor_offset = 14;
+    ws.layout_mut().editor_selection_len = 0;
+    assert!(
+        ws.dispatch_command(CommandId::EditorFind)
+            .expect("open EditorFind")
+    );
+    assert_eq!(
+        ws.layout().find_replace.initial_direction,
+        VimSearchDirection::Forward
+    );
+    ws.layout_mut().update_editor_find_query("alpha");
+    assert_eq!(ws.layout().find_replace.active_match_index, Some(1));
+    assert_eq!(ws.layout().editor_cursor_offset, 18);
+
+    ws.layout_mut().update_editor_find_query("");
+    ws.layout_mut().editor_cursor_offset = 14;
+    ws.layout_mut().editor_selection_len = 0;
+    assert!(
+        ws.dispatch_command(CommandId::VimSearchBackward)
+            .expect("set backward prompt")
+    );
+    assert_eq!(
+        ws.layout().find_replace.initial_direction,
+        VimSearchDirection::Backward
+    );
+    assert!(
+        ws.dispatch_command(CommandId::EmacsIsearchBackward)
+            .expect("isearch backward resets prompt initial direction")
+    );
+    assert_eq!(
+        ws.layout().find_replace.initial_direction,
+        VimSearchDirection::Forward
+    );
+    ws.layout_mut().update_editor_find_query("alpha");
+    assert_eq!(ws.layout().find_replace.active_match_index, Some(1));
+
+    ws.layout_mut().update_editor_find_query("");
+    ws.layout_mut().editor_cursor_offset = 14;
+    ws.layout_mut().editor_selection_len = 0;
+    assert!(
+        ws.dispatch_command(CommandId::VimSearchBackward)
+            .expect("set backward prompt again")
+    );
+    assert!(
+        ws.dispatch_command(CommandId::VimSearchForward)
+            .expect("vim search forward resets prompt initial direction")
+    );
+    assert_eq!(
+        ws.layout().find_replace.initial_direction,
+        VimSearchDirection::Forward
+    );
+    ws.layout_mut().update_editor_find_query("alpha");
+    assert_eq!(ws.layout().find_replace.active_match_index, Some(1));
+}
+
+#[test]
 fn vim_search_non_findable_fallback_and_lock_guards() {
     let (_dir, mut ws) = make_workspace();
 

@@ -5774,6 +5774,7 @@ impl LinuxWorkspaceState {
                 }
             }
             CommandId::EditorFind => {
+                self.layout.find_replace.initial_direction = VimSearchDirection::Forward;
                 if self.is_active_item_findable()? {
                     self.layout.open_editor_find(false);
                 } else {
@@ -5785,6 +5786,7 @@ impl LinuxWorkspaceState {
             CommandId::EditorFindNext => {
                 if self.is_active_item_findable()? {
                     if self.layout.find_replace.query.is_empty() {
+                        self.layout.find_replace.initial_direction = VimSearchDirection::Forward;
                         self.layout.open_editor_find(false);
                     } else {
                         self.layout.find_next_editor_match();
@@ -5797,6 +5799,7 @@ impl LinuxWorkspaceState {
             CommandId::EditorFindPrev => {
                 if self.is_active_item_findable()? {
                     if self.layout.find_replace.query.is_empty() {
+                        self.layout.find_replace.initial_direction = VimSearchDirection::Forward;
                         self.layout.open_editor_find(false);
                     } else {
                         self.layout.find_prev_editor_match();
@@ -5807,12 +5810,13 @@ impl LinuxWorkspaceState {
                 }
             }
             CommandId::VimSearchForward | CommandId::VimSearchBackward => {
-                self.layout.find_replace.vim_search_direction =
-                    if invocation.command == CommandId::VimSearchForward {
-                        VimSearchDirection::Forward
-                    } else {
-                        VimSearchDirection::Backward
-                    };
+                let direction = if invocation.command == CommandId::VimSearchForward {
+                    VimSearchDirection::Forward
+                } else {
+                    VimSearchDirection::Backward
+                };
+                self.layout.find_replace.vim_search_direction = direction;
+                self.layout.find_replace.initial_direction = direction;
                 if self.is_active_item_findable()? {
                     self.layout.open_editor_find(false);
                 } else {
@@ -5824,6 +5828,12 @@ impl LinuxWorkspaceState {
             CommandId::VimSearchNext | CommandId::VimSearchPrev => {
                 if self.is_active_item_findable()? {
                     if self.layout.find_replace.query.is_empty() {
+                        self.layout.find_replace.initial_direction =
+                            if invocation.command == CommandId::VimSearchNext {
+                                self.layout.find_replace.vim_search_direction
+                            } else {
+                                self.layout.find_replace.vim_search_direction.inverted()
+                            };
                         self.layout.open_editor_find(false);
                     } else {
                         let base = self.layout.find_replace.vim_search_direction;
@@ -5841,6 +5851,7 @@ impl LinuxWorkspaceState {
                 }
             }
             CommandId::EmacsIsearchForward | CommandId::EmacsIsearchBackward => {
+                self.layout.find_replace.initial_direction = VimSearchDirection::Forward;
                 if self.is_active_item_findable()? {
                     if !self.layout.find_replace.visible
                         || self.layout.find_replace.query.is_empty()

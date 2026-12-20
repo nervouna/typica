@@ -30,7 +30,7 @@ use typica_linux_core::{
     SearchMode, SecretKeyring, ShareCreateTicket, ShareExpiryPreset, ShareLoadTicket,
     ShareRevokeTicket, SplitOrientation, SyncReport, SyncRunOutcome, TextBufferEdit,
     ThemeStudioDraft, TokenCreateTicket, TokenExpiryPreset, TokenLoadTicket, TokenRevokeTicket,
-    VaultRotationExecution, VaultRotationOutcome, WorkspaceSearchHit,
+    VaultRotationExecution, VaultRotationOutcome, VimSearchDirection, WorkspaceSearchHit,
 };
 use typica_model::{
     AiIndexPolicy, AiIndexStatus, EncryptionMode, Folder, ItemKind, ItemRevision, Tag,
@@ -589,6 +589,13 @@ fn should_focus_find_entry_for_command(
         is_find_visible
     } else {
         should_focus_find_entry_on_isearch(was_visible, had_query, is_find_visible)
+    }
+}
+
+fn find_entry_activate_command(initial_direction: VimSearchDirection) -> CommandId {
+    match initial_direction {
+        VimSearchDirection::Forward => CommandId::EditorFindNext,
+        VimSearchDirection::Backward => CommandId::VimSearchNext,
     }
 }
 
@@ -6820,7 +6827,15 @@ pub fn build_application() -> adw::Application {
                 if ctx_ref.borrow().workspace.is_app_locked() {
                     return;
                 }
-                AppContext::dispatch_command(&ctx_ref, CommandId::EditorFindNext);
+                let cmd = find_entry_activate_command(
+                    ctx_ref
+                        .borrow()
+                        .workspace
+                        .layout()
+                        .find_replace
+                        .initial_direction,
+                );
+                AppContext::dispatch_command(&ctx_ref, cmd);
             });
         }
         {
@@ -7751,6 +7766,14 @@ mod tests {
             true,
             true
         ));
+        assert_eq!(
+            find_entry_activate_command(VimSearchDirection::Forward),
+            CommandId::EditorFindNext
+        );
+        assert_eq!(
+            find_entry_activate_command(VimSearchDirection::Backward),
+            CommandId::VimSearchNext
+        );
 
         let alt = KeyModifiers {
             alt: true,
