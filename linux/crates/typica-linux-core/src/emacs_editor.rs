@@ -101,7 +101,7 @@ impl EmacsEditorState {
         let del_end = edit_start_char.saturating_add(deleted_chars);
         let mut popped = Vec::with_capacity(self.mark_ring.len());
         while let Some(pos) = self.mark_ring.pop() {
-            let adjusted = if pos >= del_end {
+            let adjusted = if pos > del_end || (deleted_chars > 0 && pos == del_end) {
                 pos.saturating_sub(deleted_chars)
                     .saturating_add(inserted_chars)
             } else if pos > edit_start_char {
