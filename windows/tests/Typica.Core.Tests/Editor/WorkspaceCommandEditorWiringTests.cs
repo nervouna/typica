@@ -1023,8 +1023,8 @@ public sealed class WorkspaceCommandEditorWiringTests : IDisposable
         layout.FindReplace.VimSearchDirection = VimSearchDirection.Forward;
         layout.FindReplace.SetFindText("alpha");
         layout.SetEditorSelection(0, 5);
-        var executor = new TypicaEditingCommandExecutor(cmd => _ = dispatcher.Execute(cmd));
-        var dummyBuffer = new TestableTextBuffer(note.Item.ContentInline);
+        var executor = new TypicaEditingCommandExecutor(cmd => { dispatcher.Execute(cmd); });
+        var dummyBuffer = new TestableTextBuffer(note.Item.ContentInline ?? string.Empty);
         executor.Execute(
             new FfiCommandInvocation("vim.search_next", 2, null, null, null, null, null, null),
             dummyBuffer,
