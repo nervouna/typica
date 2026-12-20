@@ -432,6 +432,23 @@ public struct WorkspaceCommandDispatcher {
         return detail.item
     }
 
+    private func handleEmacsIsearch(forward: Bool) {
+        guard activeFindableItem != nil else {
+            layout.closeEditorFind()
+            layout.isSearchFocused = true
+            return
+        }
+        if !layout.isEditorFindPresented || layout.editorFindQuery.isEmpty {
+            layout.openEditorFind(includeReplace: false)
+            return
+        }
+        if forward {
+            _ = layout.findNextEditorMatch()
+        } else {
+            _ = layout.findPreviousEditorMatch()
+        }
+    }
+
     public func execute(commandId: String) {
         guard !store.isAppLocked else {
             return
@@ -496,6 +513,10 @@ public struct WorkspaceCommandDispatcher {
                     _ = layout.findPreviousEditorMatch()
                 }
             }
+        case "emacs.isearch_forward":
+            handleEmacsIsearch(forward: true)
+        case "emacs.isearch_backward":
+            handleEmacsIsearch(forward: false)
         case "editor.replace":
             if activeFindableItem != nil {
                 if !layout.isEditorFindPresented {
