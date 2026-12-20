@@ -97,6 +97,7 @@ public sealed class WorkspaceCommandDispatcher
                 return true;
 
             case "nav.quick_open":
+            case "emacs.find_file":
                 _layout.OpenCommandPalette();
                 return true;
 
@@ -194,6 +195,18 @@ public sealed class WorkspaceCommandDispatcher
             case "emacs.isearch_backward":
                 return HandleEmacsIsearch(forward: false);
 
+            case "vim.search_forward":
+                return HandleVimSearchPrompt(VimSearchDirection.Forward);
+
+            case "vim.search_backward":
+                return HandleVimSearchPrompt(VimSearchDirection.Backward);
+
+            case "vim.search_next":
+                return HandleVimSearchStep(reverse: false);
+
+            case "vim.search_prev":
+                return HandleVimSearchStep(reverse: true);
+
             case "editor.replace":
                 _layout.CloseCommandPalette();
                 if (!_layout.CanUseInEditorFind)
@@ -204,6 +217,7 @@ public sealed class WorkspaceCommandDispatcher
                 {
                     return _layout.FindReplace.Open(includeReplace: true);
                 }
+                _layout.FindReplace.IsBackwardPrompt = false;
                 _layout.FindReplace.IsReplaceVisible = true;
                 if (!string.IsNullOrEmpty(_layout.FindReplace.FindText))
                 {
@@ -787,9 +801,20 @@ public sealed class WorkspaceCommandDispatcher
         return false;
     }
 
+    public bool SubmitFindPrompt(bool shiftDown = false)
+    {
+        if (_isAppLocked?.Invoke() == true || _store.IsAppLocked)
+        {
+            return false;
+        }
+        _layout.CloseCommandPalette();
+        return _layout.FindReplace.Submit(shiftDown);
+    }
+
     private bool HandleEmacsIsearch(bool forward)
     {
         _layout.CloseCommandPalette();
+        _layout.FindReplace.IsBackwardPrompt = false;
         if (_store.IsVaultLockedScreenActive)
         {
             _layout.FindReplace.Close();
@@ -807,6 +832,43 @@ public sealed class WorkspaceCommandDispatcher
             return _layout.FindReplace.Open(includeReplace: false);
         }
         return forward ? _layout.FindReplace.FindNext() : _layout.FindReplace.FindPrevious();
+    }
+
+    private bool HandleVimSearchPrompt(VimSearchDirection direction)
+    {
+        _layout.CloseCommandPalette();
+        if (_store.IsVaultLockedScreenActive)
+        {
+            _layout.FindReplace.Close();
+            return false;
+        }
+        _layout.FindReplace.VimSearchDirection = direction;
+        if (_layout.CanUseInEditorFind)
+        {
+            return _layout.FindReplace.Open(
+                includeReplace: false,
+                backward: direction == VimSearchDirection.Backward);
+        }
+        _layout.FindReplace.Close();
+        _layout.NotifySearchFocused();
+        _onFocusSearch?.Invoke();
+        return true;
+    }
+
+    private bool HandleVimSearchStep(bool reverse)
+    {
+        _layout.CloseCommandPalette();
+        if (_store.IsVaultLockedScreenActive || !_layout.CanUseInEditorFind)
+        {
+            return false;
+        }
+        if (string.IsNullOrEmpty(_layout.FindReplace.FindText))
+        {
+            var backward = (_layout.FindReplace.VimSearchDirection == VimSearchDirection.Forward) == reverse;
+            return _layout.FindReplace.Open(includeReplace: false, backward: backward);
+        }
+        var moveForward = (_layout.FindReplace.VimSearchDirection == VimSearchDirection.Forward) != reverse;
+        return moveForward ? _layout.FindReplace.FindNext() : _layout.FindReplace.FindPrevious();
     }
 
     private void SyncLayoutFromStore()

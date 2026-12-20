@@ -36,6 +36,12 @@ public enum WorkspaceSplitOrientation
     Right
 }
 
+public enum VimSearchDirection
+{
+    Forward,
+    Backward
+}
+
 public sealed class EditorFindReplaceState : INotifyPropertyChanged
 {
     private readonly WorkspaceLayoutState _layout;
@@ -50,6 +56,8 @@ public sealed class EditorFindReplaceState : INotifyPropertyChanged
     private int _revealToken;
     private int _focusToken;
     private bool _suppressRefresh;
+    private VimSearchDirection _vimSearchDirection = VimSearchDirection.Forward;
+    private bool _isBackwardPrompt;
 
     internal EditorFindReplaceState(WorkspaceLayoutState layout)
     {
@@ -150,6 +158,18 @@ public sealed class EditorFindReplaceState : INotifyPropertyChanged
         private set => SetField(ref _focusToken, value);
     }
 
+    public VimSearchDirection VimSearchDirection
+    {
+        get => _vimSearchDirection;
+        set => SetField(ref _vimSearchDirection, value);
+    }
+
+    public bool IsBackwardPrompt
+    {
+        get => _isBackwardPrompt;
+        set => SetField(ref _isBackwardPrompt, value);
+    }
+
     public string MatchBadgeText
     {
         get
@@ -166,13 +186,14 @@ public sealed class EditorFindReplaceState : INotifyPropertyChanged
         }
     }
 
-    public bool Open(bool includeReplace = false)
+    public bool Open(bool includeReplace = false, bool backward = false)
     {
         if (!_layout.CanUseInEditorFind)
         {
             return false;
         }
         IsVisible = true;
+        IsBackwardPrompt = backward;
         if (includeReplace)
         {
             IsReplaceVisible = true;
@@ -191,6 +212,20 @@ public sealed class EditorFindReplaceState : INotifyPropertyChanged
     {
         IsVisible = false;
         IsReplaceVisible = false;
+        IsBackwardPrompt = false;
+    }
+
+    public bool Submit(bool reverse = false)
+    {
+        if (!_layout.CanUseInEditorFind)
+        {
+            return false;
+        }
+        if (string.IsNullOrEmpty(_findText))
+        {
+            return Open(includeReplace: false, backward: _isBackwardPrompt);
+        }
+        return (_isBackwardPrompt != reverse) ? FindPrevious() : FindNext();
     }
 
     public void SetFindText(string? query)
@@ -229,7 +264,7 @@ public sealed class EditorFindReplaceState : INotifyPropertyChanged
         }
 
         var preferred = new Utf16Range(_layout.EditorSelectionStart, _layout.EditorSelectionLength);
-        var chosenIndex = ResolveActiveMatchIndex(matches, preferred);
+        var chosenIndex = ResolveActiveMatchIndex(matches, preferred, backward: syncSelection && _isBackwardPrompt);
         var chosenRange = matches[chosenIndex];
         ActiveMatchIndex = chosenIndex;
         ActiveMatchRange = chosenRange;
@@ -490,6 +525,7 @@ public sealed class EditorFindReplaceState : INotifyPropertyChanged
         {
             IsVisible = false;
             IsReplaceVisible = false;
+            IsBackwardPrompt = false;
         }
         if (clearQueries)
         {
@@ -532,7 +568,10 @@ public sealed class EditorFindReplaceState : INotifyPropertyChanged
         return matches;
     }
 
-    private static int ResolveActiveMatchIndex(IReadOnlyList<Utf16Range> matches, Utf16Range preferredSelection)
+    private static int ResolveActiveMatchIndex(
+        IReadOnlyList<Utf16Range> matches,
+        Utf16Range preferredSelection,
+        bool backward = false)
     {
         for (var i = 0; i < matches.Count; i++)
         {
@@ -540,6 +579,17 @@ public sealed class EditorFindReplaceState : INotifyPropertyChanged
             {
                 return i;
             }
+        }
+        if (backward)
+        {
+            for (var i = matches.Count - 1; i >= 0; i--)
+            {
+                if (matches[i].Start <= preferredSelection.Start)
+                {
+                    return i;
+                }
+            }
+            return matches.Count - 1;
         }
         for (var i = 0; i < matches.Count; i++)
         {
@@ -1070,6 +1120,8 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
         FocusedPane = null;
         IsEditorFocused = false;
         IsSearchFocused = false;
+        FindReplace.VimSearchDirection = VimSearchDirection.Forward;
+        FindReplace.IsBackwardPrompt = false;
         _lockedRedactedItemId = null;
         SelectedItemId = null;
 
