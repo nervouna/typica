@@ -124,6 +124,28 @@ public sealed class TypicaEditingCommandExecutor
         int StartLocation
     );
 
+    private static readonly IReadOnlyDictionary<string, (FfiVimOperator Op, FfiCommandTarget Target)> DirectLineOperators =
+        new Dictionary<string, (FfiVimOperator, FfiCommandTarget)>(StringComparer.Ordinal)
+        {
+            ["vim.delete_line"] = (FfiVimOperator.Delete, new FfiCommandTarget.Line()),
+            ["vim.delete_to_line_end"] = (FfiVimOperator.Delete, new FfiCommandTarget.Motion(new FfiVimMotion.LineEnd())),
+            ["vim.change_line"] = (FfiVimOperator.Change, new FfiCommandTarget.Line()),
+            ["vim.change_to_line_end"] = (FfiVimOperator.Change, new FfiCommandTarget.Motion(new FfiVimMotion.LineEnd())),
+            ["vim.yank_line"] = (FfiVimOperator.Yank, new FfiCommandTarget.Line()),
+            ["vim.indent_line"] = (FfiVimOperator.Indent, new FfiCommandTarget.Line()),
+            ["vim.outdent_line"] = (FfiVimOperator.Outdent, new FfiCommandTarget.Line()),
+        };
+
+    private static readonly IReadOnlyDictionary<string, FfiVimOperator> DirectMotionOperators =
+        new Dictionary<string, FfiVimOperator>(StringComparer.Ordinal)
+        {
+            ["vim.delete_motion"] = FfiVimOperator.Delete,
+            ["vim.change_motion"] = FfiVimOperator.Change,
+            ["vim.yank_motion"] = FfiVimOperator.Yank,
+            ["vim.indent_motion"] = FfiVimOperator.Indent,
+            ["vim.outdent_motion"] = FfiVimOperator.Outdent,
+        };
+
     private readonly Dictionary<string, RegisterValue> _registers = new(StringComparer.Ordinal);
     private readonly List<string> _killRing = new();
     private readonly List<int> _markRing = new();
@@ -221,19 +243,20 @@ public sealed class TypicaEditingCommandExecutor
             _pendingInsertSession = null;
         }
 
-        if (invocation.Operator is { } op)
+        if (ResolveOperatorInvocation(invocation, previousVimMode) is { } resolvedOperator)
         {
-            var applied = ExecuteOperator(op, invocation, count, target, previousVimMode);
+            var (op, resolvedInvocation) = resolvedOperator;
+            var applied = ExecuteOperator(op, resolvedInvocation, count, target, previousVimMode);
             if (applied && op != FfiVimOperator.Yank && !_isReplayingRepeat)
             {
                 _lastRepeatableEdit = new RepeatableEdit(
-                    invocation,
+                    resolvedInvocation,
                     0,
                     0,
                     op == FfiVimOperator.Change ? string.Empty : null);
                 if (op == FfiVimOperator.Change)
                 {
-                    BeginInsertRecording(invocation, isMutatingEntry: true, keymapMode, target);
+                    BeginInsertRecording(resolvedInvocation, isMutatingEntry: true, keymapMode, target);
                 }
             }
             ClearVisualSelection();
@@ -695,7 +718,7 @@ public sealed class TypicaEditingCommandExecutor
                 break;
 
             default:
-                if (ResolveMotion(invocation) is { } motion)
+                if (ResolveMotion(invocation, parsedArgs) is { } motion)
                 {
                     var text = target.BufferText;
                     var baseLoc = (vimMode == FfiVimMode.Visual || vimMode == FfiVimMode.VisualLine)
@@ -744,7 +767,8 @@ public sealed class TypicaEditingCommandExecutor
         bool linewise;
 
         if ((previousVimMode == FfiVimMode.Visual || previousVimMode == FfiVimMode.VisualLine) &&
-            target.SelectedUtf16Range.Length > 0)
+            target.SelectedUtf16Range.Length > 0 &&
+            invocation.Target is null or FfiCommandTarget.Line)
         {
             targetRange = ClampRange(target.SelectedUtf16Range, text.Length);
             linewise = previousVimMode == FfiVimMode.VisualLine;
@@ -966,6 +990,22 @@ public sealed class TypicaEditingCommandExecutor
         try
         {
             var inv = hasExplicitCount ? edit.Invocation with { Count = (uint)repeatCount } : edit.Invocation;
+            if (inv.Operator is { } op)
+            {
+                var applied = ExecuteOperator(op, inv, Math.Max(1, (int)inv.Count), target, previousVimMode);
+                ClearVisualSelection();
+                if (!applied)
+                {
+                    return;
+                }
+                if (op == FfiVimOperator.Change && !string.IsNullOrEmpty(edit.InsertedText))
+                {
+                    target.ReplaceUtf16Range(target.SelectedUtf16Range, edit.InsertedText);
+                    RetreatCursorAfterLeavingInsert(target);
+                }
+                _pendingInsertSession = null;
+                return;
+            }
             Execute(inv, target, keymapMode, previousVimMode, vimMode);
             if (!string.IsNullOrEmpty(edit.InsertedText))
             {
@@ -1131,7 +1171,38 @@ public sealed class TypicaEditingCommandExecutor
         target.SelectedUtf16Range = new Utf16Range(loc, 0);
     }
 
-    private FfiVimMotion? ResolveMotion(FfiCommandInvocation invocation)
+    private static (FfiVimOperator Op, FfiCommandInvocation Invocation)? ResolveOperatorInvocation(
+        FfiCommandInvocation invocation,
+        FfiVimMode previousVimMode)
+    {
+        if (invocation.Operator is { } op)
+        {
+            return (op, invocation);
+        }
+        if (DirectLineOperators.TryGetValue(invocation.CommandId, out var lineEntry))
+        {
+            var resolved = invocation with
+            {
+                Operator = lineEntry.Op,
+                Target = invocation.Target ?? lineEntry.Target
+            };
+            return (lineEntry.Op, resolved);
+        }
+        if (DirectMotionOperators.TryGetValue(invocation.CommandId, out var motionOp))
+        {
+            var resolved = invocation with
+            {
+                Operator = motionOp,
+                Target = invocation.Target ?? (previousVimMode == FfiVimMode.VisualLine ? new FfiCommandTarget.Line() : null)
+            };
+            return (motionOp, resolved);
+        }
+        return null;
+    }
+
+    private static FfiVimMotion? ResolveMotion(
+        FfiCommandInvocation invocation,
+        Dictionary<string, string>? parsedArgs)
     {
         if (invocation.Target is FfiCommandTarget.Motion m)
         {
@@ -1154,6 +1225,7 @@ public sealed class TypicaEditingCommandExecutor
             "vim.move_line_end" or "editor.move_line_end" or "emacs.move_line_end" => new FfiVimMotion.LineEnd(),
             "vim.move_doc_start" or "editor.move_doc_start" or "emacs.move_doc_start" => new FfiVimMotion.DocStart(),
             "vim.move_doc_end" or "editor.move_doc_end" or "emacs.move_doc_end" => new FfiVimMotion.DocEnd(),
+            "vim.move_line_number" => ResolveLineNumberMotion(invocation, parsedArgs),
             "vim.move_paragraph_forward" => new FfiVimMotion.ParagraphForward(),
             "vim.move_paragraph_backward" => new FfiVimMotion.ParagraphBackward(),
             "vim.move_matching_bracket" => new FfiVimMotion.MatchingBracket(),
@@ -1165,6 +1237,23 @@ public sealed class TypicaEditingCommandExecutor
             "vim.repeat_find_reverse" => new FfiVimMotion.RepeatFindReverse(),
             _ => null
         };
+    }
+
+    private static FfiVimMotion ResolveLineNumberMotion(
+        FfiCommandInvocation invocation,
+        Dictionary<string, string>? parsedArgs)
+    {
+        if (parsedArgs is not null &&
+            parsedArgs.TryGetValue("line", out var lineStr) &&
+            int.TryParse(lineStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var lineNum))
+        {
+            return new FfiVimMotion.LineNumber((uint)Math.Max(1, lineNum));
+        }
+        if (invocation.Count > 1)
+        {
+            return new FfiVimMotion.LineNumber(invocation.Count);
+        }
+        return new FfiVimMotion.DocEnd();
     }
 
     private (Utf16Range Range, bool Linewise) ResolveOperatorMotionRange(
