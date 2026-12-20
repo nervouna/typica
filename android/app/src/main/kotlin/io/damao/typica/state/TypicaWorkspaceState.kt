@@ -124,6 +124,12 @@ enum class EditorPresentationMode(val label: String) {
     SPLIT("Split"),
 }
 
+enum class SplitPaneOrientation {
+    NONE,
+    BELOW,
+    RIGHT,
+}
+
 data class EditorFindMatch(
     val start: Int,
     val end: Int,
@@ -279,6 +285,12 @@ data class WorkspaceUiState(
     val lastError: String? = null,
     val navigationBackStack: List<String> = emptyList(),
     val navigationForwardStack: List<String> = emptyList(),
+    val openTabItemIds: List<String> = emptyList(),
+    val tabTitlesByItemId: Map<String, String> = emptyMap(),
+    val splitPaneOrientation: SplitPaneOrientation = SplitPaneOrientation.NONE,
+    val activeSplitPaneIndex: Int = 0,
+    val secondaryPaneItemId: String? = null,
+    val secondaryPaneDetail: FfiItemDetail? = null,
     val focusedPane: WorkspacePaneFocus? = null,
     val focusRequestToken: Long = 0L,
 ) {
@@ -287,6 +299,34 @@ data class WorkspaceUiState(
 
     val canNavigateForward: Boolean
         get() = navigationForwardStack.isNotEmpty()
+
+    fun tabTitle(itemId: String): String {
+        if (selectedItemId == itemId && editorDraft.itemId == itemId) {
+            if (editorDraft.isLocked) {
+                return "Locked Item"
+            }
+            return editorDraft.title.trim().ifEmpty { "Untitled" }
+        }
+        val secondary = secondaryPaneDetail
+        if (secondaryPaneItemId == itemId && secondary != null && secondary.item.id == itemId) {
+            if (secondary.item.decryptionLocked) {
+                return "Locked Item"
+            }
+            return secondary.item.title.trim().ifEmpty { "Untitled" }
+        }
+        val listItem = items.firstOrNull { it.id == itemId }
+        if (listItem != null) {
+            if (listItem.encryptionMode == FfiEncryptionMode.E2EE_V1 && !vaultUnlocked) {
+                return "Locked Item"
+            }
+            return listItem.title.trim().ifEmpty { "Untitled" }
+        }
+        val cachedTitle = tabTitlesByItemId[itemId]
+        if (cachedTitle != null) {
+            return cachedTitle.trim().ifEmpty { "Untitled" }
+        }
+        return if (!vaultUnlocked) "Locked Item" else "Untitled"
+    }
 }
 
 class TypicaWorkspaceState(
@@ -557,6 +597,12 @@ class TypicaWorkspaceState(
                         lastError = null,
                         navigationBackStack = emptyList(),
                         navigationForwardStack = emptyList(),
+                        openTabItemIds = emptyList(),
+                        tabTitlesByItemId = emptyMap(),
+                        splitPaneOrientation = SplitPaneOrientation.NONE,
+                        activeSplitPaneIndex = 0,
+                        secondaryPaneItemId = null,
+                        secondaryPaneDetail = null,
                         focusedPane = null,
                         isSearchFocused = false,
                     )
@@ -628,6 +674,16 @@ class TypicaWorkspaceState(
                     lastError = null,
                     navigationBackStack = emptyList(),
                     navigationForwardStack = emptyList(),
+                    openTabItemIds = if (lastDetail != null) listOf(lastDetail.item.id) else emptyList(),
+                    tabTitlesByItemId = if (lastDetail != null && !lastDetail.item.decryptionLocked) {
+                        mapOf(lastDetail.item.id to lastDetail.item.title)
+                    } else {
+                        emptyMap()
+                    },
+                    splitPaneOrientation = SplitPaneOrientation.NONE,
+                    activeSplitPaneIndex = 0,
+                    secondaryPaneItemId = null,
+                    secondaryPaneDetail = null,
                     focusedPane = null,
                 )
             }
@@ -783,7 +839,22 @@ class TypicaWorkspaceState(
             if (itemId == _uiState.value.selectedItemId) {
                 cancelRemoteItemResolution()
                 _uiState.update { current ->
-                    val updated = current.copy(isOpeningRemoteItem = false)
+                    val currentDetail = current.selectedItemDetail
+                    val nextOpenTabs = if (itemId != null && itemId !in current.openTabItemIds) {
+                        current.openTabItemIds + itemId
+                    } else {
+                        current.openTabItemIds
+                    }
+                    val nextTabTitles = if (itemId != null && currentDetail != null && currentDetail.item.id == itemId && !currentDetail.item.decryptionLocked) {
+                        current.tabTitlesByItemId + (itemId to currentDetail.item.title)
+                    } else {
+                        current.tabTitlesByItemId
+                    }
+                    val updated = current.copy(
+                        isOpeningRemoteItem = false,
+                        openTabItemIds = nextOpenTabs,
+                        tabTitlesByItemId = nextTabTitles,
+                    )
                     if (itemId != null) {
                         when (updated.layoutMode) {
                             AdaptiveLayoutMode.COMPACT -> updated.copy(compactRoute = CompactRoute.EDITOR)
@@ -860,7 +931,22 @@ class TypicaWorkspaceState(
             if (itemId == _uiState.value.selectedItemId) {
                 cancelRemoteItemResolution()
                 _uiState.update { current ->
-                    val updated = current.copy(isOpeningRemoteItem = false)
+                    val currentDetail = current.selectedItemDetail
+                    val nextOpenTabs = if (itemId != null && itemId !in current.openTabItemIds) {
+                        current.openTabItemIds + itemId
+                    } else {
+                        current.openTabItemIds
+                    }
+                    val nextTabTitles = if (itemId != null && currentDetail != null && currentDetail.item.id == itemId && !currentDetail.item.decryptionLocked) {
+                        current.tabTitlesByItemId + (itemId to currentDetail.item.title)
+                    } else {
+                        current.tabTitlesByItemId
+                    }
+                    val updated = current.copy(
+                        isOpeningRemoteItem = false,
+                        openTabItemIds = nextOpenTabs,
+                        tabTitlesByItemId = nextTabTitles,
+                    )
                     if (itemId != null) {
                         when (updated.layoutMode) {
                             AdaptiveLayoutMode.COMPACT -> updated.copy(compactRoute = CompactRoute.EDITOR)
@@ -997,6 +1083,16 @@ class TypicaWorkspaceState(
                 } else {
                     current.isSidebarVisible
                 }
+                val nextOpenTabs = if (nextItemId != null && nextItemId !in current.openTabItemIds) {
+                    current.openTabItemIds + nextItemId
+                } else {
+                    current.openTabItemIds
+                }
+                val nextTabTitles = when {
+                    nextItemId == null || detail == null -> current.tabTitlesByItemId
+                    detail.item.decryptionLocked -> current.tabTitlesByItemId - nextItemId
+                    else -> current.tabTitlesByItemId + (nextItemId to detail.item.title)
+                }
                 shouldFetchAi = current.isInspectorVisible && detail != null && !isVaultExcluded && current.syncConfigured
                 current.copy(
                     selectedItemId = nextItemId,
@@ -1039,6 +1135,8 @@ class TypicaWorkspaceState(
                     lastError = null,
                     navigationBackStack = nextBackStack,
                     navigationForwardStack = nextForwardStack,
+                    openTabItemIds = nextOpenTabs,
+                    tabTitlesByItemId = nextTabTitles,
                 )
             }
             if (!applied) {
@@ -1521,6 +1619,16 @@ class TypicaWorkspaceState(
                         lastError = null,
                         navigationBackStack = nextBackStack,
                         navigationForwardStack = emptyList(),
+                        openTabItemIds = if (created.item.id in state.openTabItemIds) {
+                            state.openTabItemIds
+                        } else {
+                            state.openTabItemIds + created.item.id
+                        },
+                        tabTitlesByItemId = if (!created.item.decryptionLocked) {
+                            state.tabTitlesByItemId + (created.item.id to created.item.title)
+                        } else {
+                            state.tabTitlesByItemId - created.item.id
+                        },
                     )
                 }
                 if (current.isGraphVisible) {
@@ -1757,6 +1865,16 @@ class TypicaWorkspaceState(
                             pendingEdits = if (contentMatchesDraft) state.editorDraft.pendingEdits else emptyList(),
                         ),
                         outboxPending = outbox,
+                        tabTitlesByItemId = if (!updated.item.decryptionLocked) {
+                            state.tabTitlesByItemId + (updated.item.id to updated.item.title)
+                        } else {
+                            state.tabTitlesByItemId - updated.item.id
+                        },
+                        secondaryPaneDetail = if (state.secondaryPaneItemId == updated.item.id) {
+                            updated
+                        } else {
+                            state.secondaryPaneDetail
+                        },
                         lastError = null,
                     )
                 }
@@ -1823,6 +1941,16 @@ class TypicaWorkspaceState(
                         selectedItemDetail = updated,
                         editorDraft = it.editorDraft.copy(baseRevision = updated.item.revision),
                         outboxPending = outbox,
+                        tabTitlesByItemId = if (!updated.item.decryptionLocked) {
+                            it.tabTitlesByItemId + (updated.item.id to updated.item.title)
+                        } else {
+                            it.tabTitlesByItemId - updated.item.id
+                        },
+                        secondaryPaneDetail = if (it.secondaryPaneItemId == updated.item.id) {
+                            updated
+                        } else {
+                            it.secondaryPaneDetail
+                        },
                         lastError = null,
                     )
                 }
@@ -1968,6 +2096,28 @@ class TypicaWorkspaceState(
                             filteringHistory(state.navigationForwardStack, itemId),
                             if (clearedSelection) null else state.selectedItemId,
                         ),
+                        openTabItemIds = state.openTabItemIds.filterNot { it == itemId },
+                        tabTitlesByItemId = state.tabTitlesByItemId - itemId,
+                        splitPaneOrientation = if (clearedSelection || state.secondaryPaneItemId == itemId) {
+                            SplitPaneOrientation.NONE
+                        } else {
+                            state.splitPaneOrientation
+                        },
+                        activeSplitPaneIndex = if (clearedSelection || state.secondaryPaneItemId == itemId) {
+                            0
+                        } else {
+                            state.activeSplitPaneIndex
+                        },
+                        secondaryPaneItemId = if (clearedSelection || state.secondaryPaneItemId == itemId) {
+                            null
+                        } else {
+                            state.secondaryPaneItemId
+                        },
+                        secondaryPaneDetail = if (clearedSelection || state.secondaryPaneItemId == itemId) {
+                            null
+                        } else {
+                            state.secondaryPaneDetail
+                        },
                     )
                 }
                 if (current.isGraphVisible) {
@@ -2065,6 +2215,16 @@ class TypicaWorkspaceState(
                         selectedRevisions = if (isSelected) refreshedRevisions else state.selectedRevisions,
                         editorDraft = if (isSelected) draftFromDetail(restored) else state.editorDraft,
                         outboxPending = outbox,
+                        tabTitlesByItemId = if (restored.item.id in state.openTabItemIds && !restored.item.decryptionLocked) {
+                            state.tabTitlesByItemId + (restored.item.id to restored.item.title)
+                        } else {
+                            state.tabTitlesByItemId
+                        },
+                        secondaryPaneDetail = if (state.secondaryPaneItemId == restored.item.id) {
+                            restored
+                        } else {
+                            state.secondaryPaneDetail
+                        },
                         lastError = null,
                     )
                 }
@@ -2171,6 +2331,28 @@ class TypicaWorkspaceState(
                             filteringHistorySet(state.navigationForwardStack, purgedIds),
                             if (clearedSelection) null else state.selectedItemId,
                         ),
+                        openTabItemIds = state.openTabItemIds.filterNot { it in purgedIds },
+                        tabTitlesByItemId = state.tabTitlesByItemId - purgedIds,
+                        splitPaneOrientation = if (clearedSelection || state.secondaryPaneItemId in purgedIds) {
+                            SplitPaneOrientation.NONE
+                        } else {
+                            state.splitPaneOrientation
+                        },
+                        activeSplitPaneIndex = if (clearedSelection || state.secondaryPaneItemId in purgedIds) {
+                            0
+                        } else {
+                            state.activeSplitPaneIndex
+                        },
+                        secondaryPaneItemId = if (clearedSelection || state.secondaryPaneItemId in purgedIds) {
+                            null
+                        } else {
+                            state.secondaryPaneItemId
+                        },
+                        secondaryPaneDetail = if (clearedSelection || state.secondaryPaneItemId in purgedIds) {
+                            null
+                        } else {
+                            state.secondaryPaneDetail
+                        },
                     )
                 }
                 if (current.isGraphVisible) {
@@ -2247,6 +2429,16 @@ class TypicaWorkspaceState(
                         ),
                         aiExcludedByVault = isVaultExcluded,
                         outboxPending = outbox,
+                        tabTitlesByItemId = if (!updated.item.decryptionLocked) {
+                            state.tabTitlesByItemId + (updated.item.id to updated.item.title)
+                        } else {
+                            state.tabTitlesByItemId - updated.item.id
+                        },
+                        secondaryPaneDetail = if (state.secondaryPaneItemId == updated.item.id) {
+                            updated
+                        } else {
+                            state.secondaryPaneDetail
+                        },
                         lastError = null,
                     )
                 }
@@ -3628,6 +3820,427 @@ class TypicaWorkspaceState(
             end -= 1
         }
         return if (end == stack.size) stack else stack.subList(0, end)
+    }
+
+    private fun isItemSelectable(detail: FfiItemDetail?, trashOnly: Boolean): Boolean {
+        return detail != null && (detail.item.deletedAt == null || trashOnly)
+    }
+
+    private fun ensureSplitPanesVaultUnlockedLocked(): Boolean {
+        val current = _uiState.value
+        val vaultUnlocked = repository.isVaultUnlocked()
+        val activeLocked = current.editorDraft.isLocked ||
+            (current.selectedItemId != null && repository.isItemVaultIsolated(current.selectedItemId) && !vaultUnlocked)
+        val secondaryLocked = current.secondaryPaneItemId != null &&
+            repository.isItemVaultIsolated(current.secondaryPaneItemId) &&
+            !vaultUnlocked
+        if (activeLocked || secondaryLocked) {
+            _uiState.update {
+                it.copy(lastError = "Unlock Privacy Vault before using split panes with an encrypted item.")
+            }
+            return false
+        }
+        return true
+    }
+
+    private fun pruneInvalidTabsAndSplitLocked() {
+        val current = _uiState.value
+        val trashOnly = current.trashOnly
+        val validTabs = mutableListOf<String>()
+        val nextTitles = current.tabTitlesByItemId.toMutableMap()
+        val invalidIds = mutableSetOf<String>()
+        for (tabId in current.openTabItemIds) {
+            val detail = runCatching { repository.getItem(tabId) }.getOrNull()
+            if (isItemSelectable(detail, trashOnly)) {
+                validTabs.add(tabId)
+                if (detail != null && !detail.item.decryptionLocked) {
+                    nextTitles[tabId] = detail.item.title
+                } else {
+                    nextTitles.remove(tabId)
+                }
+            } else {
+                invalidIds.add(tabId)
+                nextTitles.remove(tabId)
+            }
+        }
+        var nextOrientation = current.splitPaneOrientation
+        var nextActivePaneIndex = current.activeSplitPaneIndex
+        var nextSecondaryId = current.secondaryPaneItemId
+        var nextSecondaryDetail = current.secondaryPaneDetail
+        if (nextOrientation != SplitPaneOrientation.NONE) {
+            val activeDetail = current.selectedItemId?.let { runCatching { repository.getItem(it) }.getOrNull() }
+            val secondaryDetail = nextSecondaryId?.let { runCatching { repository.getItem(it) }.getOrNull() }
+            val activeInvalid = current.selectedItemId != null && !isItemSelectable(activeDetail, trashOnly)
+            val secondaryInvalid = nextSecondaryId != null && !isItemSelectable(secondaryDetail, trashOnly)
+            if (activeInvalid || secondaryInvalid) {
+                nextOrientation = SplitPaneOrientation.NONE
+                nextActivePaneIndex = 0
+                nextSecondaryId = null
+                nextSecondaryDetail = null
+            } else {
+                nextSecondaryDetail = secondaryDetail
+            }
+        }
+        if (invalidIds.isNotEmpty() ||
+            validTabs != current.openTabItemIds ||
+            nextTitles != current.tabTitlesByItemId ||
+            nextOrientation != current.splitPaneOrientation ||
+            nextActivePaneIndex != current.activeSplitPaneIndex ||
+            nextSecondaryId != current.secondaryPaneItemId ||
+            nextSecondaryDetail != current.secondaryPaneDetail
+        ) {
+            _uiState.update { state ->
+                state.copy(
+                    openTabItemIds = validTabs,
+                    tabTitlesByItemId = nextTitles,
+                    navigationBackStack = trimAdjacentTopHistory(
+                        filteringHistorySet(state.navigationBackStack, invalidIds),
+                        state.selectedItemId,
+                    ),
+                    navigationForwardStack = trimAdjacentTopHistory(
+                        filteringHistorySet(state.navigationForwardStack, invalidIds),
+                        state.selectedItemId,
+                    ),
+                    splitPaneOrientation = nextOrientation,
+                    activeSplitPaneIndex = nextActivePaneIndex,
+                    secondaryPaneItemId = nextSecondaryId,
+                    secondaryPaneDetail = nextSecondaryDetail,
+                )
+            }
+        }
+    }
+
+    fun selectTab(itemId: String): Boolean {
+        synchronized(editorDraftLock) {
+            val current = _uiState.value
+            if (isClosed.get() || current.isAppLocked) {
+                return false
+            }
+            if (rejectIfVaultRotating()) {
+                return false
+            }
+            val detail = runCatching { repository.getItem(itemId) }.getOrNull()
+            if (!isItemSelectable(detail, current.trashOnly)) {
+                _uiState.update { state ->
+                    val collapseSplit = state.selectedItemId == itemId || state.secondaryPaneItemId == itemId
+                    state.copy(
+                        openTabItemIds = state.openTabItemIds.filterNot { it == itemId },
+                        tabTitlesByItemId = state.tabTitlesByItemId - itemId,
+                        navigationBackStack = trimAdjacentTopHistory(
+                            filteringHistory(state.navigationBackStack, itemId),
+                            if (state.selectedItemId == itemId) null else state.selectedItemId,
+                        ),
+                        navigationForwardStack = trimAdjacentTopHistory(
+                            filteringHistory(state.navigationForwardStack, itemId),
+                            if (state.selectedItemId == itemId) null else state.selectedItemId,
+                        ),
+                        splitPaneOrientation = if (collapseSplit) SplitPaneOrientation.NONE else state.splitPaneOrientation,
+                        activeSplitPaneIndex = if (collapseSplit) 0 else state.activeSplitPaneIndex,
+                        secondaryPaneItemId = if (collapseSplit) null else state.secondaryPaneItemId,
+                        secondaryPaneDetail = if (collapseSplit) null else state.secondaryPaneDetail,
+                    )
+                }
+                return false
+            }
+            if (itemId == current.selectedItemId) {
+                selectItem(itemId)
+                return true
+            }
+            if (!saveCurrentDraft()) {
+                return false
+            }
+            cancelRemoteItemResolution()
+            return try {
+                applyOpenedItemDetail(detail)
+            } catch (err: Throwable) {
+                _uiState.update { it.copy(lastError = err.message ?: "Failed to select tab") }
+                false
+            }
+        }
+    }
+
+    fun cycleTab(forward: Boolean): Boolean {
+        synchronized(editorDraftLock) {
+            val current = _uiState.value
+            if (isClosed.get() || current.isAppLocked) {
+                return false
+            }
+            if (rejectIfVaultRotating()) {
+                return false
+            }
+            pruneInvalidTabsAndSplitLocked()
+            val latest = _uiState.value
+            val tabs = latest.openTabItemIds
+            if (tabs.isEmpty()) {
+                return false
+            }
+            val currentId = latest.selectedItemId
+            val currentIndex = if (currentId != null) tabs.indexOf(currentId) else -1
+            if (tabs.size == 1 && currentIndex == 0) {
+                return false
+            }
+            val step = if (forward) 1 else -1
+            val targetId = if (currentIndex >= 0) {
+                val nextIndex = (currentIndex + step + tabs.size) % tabs.size
+                tabs[nextIndex]
+            } else {
+                if (forward) tabs.first() else tabs.last()
+            }
+            if (targetId == currentId) {
+                return false
+            }
+            if (!saveCurrentDraft()) {
+                return false
+            }
+            val detail = runCatching { repository.getItem(targetId) }.getOrNull()
+            if (!isItemSelectable(detail, _uiState.value.trashOnly)) {
+                pruneInvalidTabsAndSplitLocked()
+                return false
+            }
+            cancelRemoteItemResolution()
+            return try {
+                applyOpenedItemDetail(detail)
+            } catch (err: Throwable) {
+                _uiState.update { it.copy(lastError = err.message ?: "Failed to switch tab") }
+                false
+            }
+        }
+    }
+
+    fun closeTab(itemId: String? = null): Boolean {
+        synchronized(editorDraftLock) {
+            val current = _uiState.value
+            if (isClosed.get() || current.isAppLocked) {
+                return false
+            }
+            if (rejectIfVaultRotating()) {
+                return false
+            }
+            val targetId = itemId ?: current.selectedItemId ?: current.openTabItemIds.lastOrNull() ?: return false
+            val removedIndex = current.openTabItemIds.indexOf(targetId)
+            if (removedIndex < 0 && targetId != current.selectedItemId) {
+                return false
+            }
+            if (targetId == current.selectedItemId) {
+                if (!saveCurrentDraft()) {
+                    return false
+                }
+            }
+            val latest = _uiState.value
+            val remaining = latest.openTabItemIds.filterNot { it == targetId }.toMutableList()
+            val updatedTitles = latest.tabTitlesByItemId - targetId
+            if (targetId != latest.selectedItemId) {
+                _uiState.update { state ->
+                    state.copy(
+                        openTabItemIds = remaining,
+                        tabTitlesByItemId = updatedTitles,
+                    )
+                }
+                return true
+            }
+            var fallbackDetail: FfiItemDetail? = null
+            var searchIndex = if (removedIndex >= 0) removedIndex else 0
+            val prunedIds = mutableSetOf(targetId)
+            while (remaining.isNotEmpty()) {
+                val fallbackIndex = searchIndex.coerceAtMost(remaining.lastIndex)
+                val candidateId = remaining[fallbackIndex]
+                val candidateDetail = runCatching { repository.getItem(candidateId) }.getOrNull()
+                if (isItemSelectable(candidateDetail, latest.trashOnly)) {
+                    fallbackDetail = candidateDetail
+                    break
+                }
+                remaining.removeAt(fallbackIndex)
+                prunedIds.add(candidateId)
+                searchIndex = fallbackIndex
+            }
+            val nextBack = trimAdjacentTopHistory(
+                filteringHistorySet(latest.navigationBackStack, prunedIds),
+                fallbackDetail?.item?.id,
+            )
+            val nextForward = trimAdjacentTopHistory(
+                filteringHistorySet(latest.navigationForwardStack, prunedIds),
+                fallbackDetail?.item?.id,
+            )
+            cancelRemoteItemResolution()
+            _uiState.update { state ->
+                val collapseSplit = fallbackDetail == null
+                state.copy(
+                    openTabItemIds = remaining,
+                    tabTitlesByItemId = updatedTitles - prunedIds,
+                    splitPaneOrientation = if (collapseSplit) SplitPaneOrientation.NONE else state.splitPaneOrientation,
+                    activeSplitPaneIndex = if (collapseSplit) 0 else state.activeSplitPaneIndex,
+                    secondaryPaneItemId = if (collapseSplit) null else state.secondaryPaneItemId,
+                    secondaryPaneDetail = if (collapseSplit) null else state.secondaryPaneDetail,
+                    compactRoute = if (fallbackDetail == null && state.layoutMode == AdaptiveLayoutMode.COMPACT) {
+                        CompactRoute.ITEM_LIST
+                    } else {
+                        state.compactRoute
+                    },
+                )
+            }
+            return try {
+                applyOpenedItemDetail(
+                    detail = fallbackDetail,
+                    recordHistory = false,
+                    overrideBackStack = nextBack,
+                    overrideForwardStack = nextForward,
+                )
+            } catch (err: Throwable) {
+                _uiState.update { it.copy(lastError = err.message ?: "Failed to close tab") }
+                false
+            }
+        }
+    }
+
+    fun splitWindow(orientation: SplitPaneOrientation): Boolean {
+        if (orientation == SplitPaneOrientation.NONE) {
+            return deleteOtherWindows()
+        }
+        synchronized(editorDraftLock) {
+            val current = _uiState.value
+            if (isClosed.get() || current.isAppLocked) {
+                return false
+            }
+            if (rejectIfVaultRotating()) {
+                return false
+            }
+            if (!ensureSplitPanesVaultUnlockedLocked()) {
+                return false
+            }
+            if (!saveCurrentDraft()) {
+                return false
+            }
+            pruneInvalidTabsAndSplitLocked()
+            _uiState.update { state ->
+                if (state.splitPaneOrientation == SplitPaneOrientation.NONE) {
+                    state.copy(
+                        splitPaneOrientation = orientation,
+                        activeSplitPaneIndex = 0,
+                        secondaryPaneItemId = state.selectedItemId,
+                        secondaryPaneDetail = state.selectedItemDetail,
+                        isGraphVisible = if (state.selectedItemId != null) false else state.isGraphVisible,
+                        compactRoute = if (state.layoutMode == AdaptiveLayoutMode.COMPACT && state.selectedItemId != null) {
+                            CompactRoute.EDITOR
+                        } else {
+                            state.compactRoute
+                        },
+                    )
+                } else {
+                    state.copy(
+                        splitPaneOrientation = orientation,
+                        isGraphVisible = if (state.selectedItemId != null) false else state.isGraphVisible,
+                    )
+                }
+            }
+            return true
+        }
+    }
+
+    fun deleteOtherWindows(): Boolean {
+        synchronized(editorDraftLock) {
+            val current = _uiState.value
+            if (isClosed.get() || current.isAppLocked) {
+                return false
+            }
+            if (rejectIfVaultRotating()) {
+                return false
+            }
+            if (!ensureSplitPanesVaultUnlockedLocked()) {
+                return false
+            }
+            if (!saveCurrentDraft()) {
+                return false
+            }
+            pruneInvalidTabsAndSplitLocked()
+            val wasSplit = _uiState.value.splitPaneOrientation != SplitPaneOrientation.NONE
+            _uiState.update { state ->
+                state.copy(
+                    splitPaneOrientation = SplitPaneOrientation.NONE,
+                    activeSplitPaneIndex = 0,
+                    secondaryPaneItemId = null,
+                    secondaryPaneDetail = null,
+                )
+            }
+            return wasSplit
+        }
+    }
+
+    fun otherWindow(): Boolean {
+        synchronized(editorDraftLock) {
+            val current = _uiState.value
+            if (isClosed.get() || current.isAppLocked) {
+                return false
+            }
+            if (rejectIfVaultRotating()) {
+                return false
+            }
+            if (!ensureSplitPanesVaultUnlockedLocked()) {
+                return false
+            }
+            if (!saveCurrentDraft()) {
+                return false
+            }
+            pruneInvalidTabsAndSplitLocked()
+            val latest = _uiState.value
+            if (latest.splitPaneOrientation == SplitPaneOrientation.NONE) {
+                return false
+            }
+            val previousActiveId = latest.selectedItemId
+            val previousActiveDetail = latest.selectedItemDetail
+            val targetId = latest.secondaryPaneItemId
+            val nextPaneIndex = 1 - latest.activeSplitPaneIndex
+            if (targetId == previousActiveId) {
+                _uiState.update { state ->
+                    state.copy(
+                        activeSplitPaneIndex = nextPaneIndex,
+                        secondaryPaneItemId = previousActiveId,
+                        secondaryPaneDetail = previousActiveDetail,
+                        focusedPane = WorkspacePaneFocus.EDITOR,
+                        focusRequestToken = state.focusRequestToken + 1L,
+                        isGraphVisible = false,
+                        compactRoute = if (state.layoutMode == AdaptiveLayoutMode.COMPACT && previousActiveId != null) {
+                            CompactRoute.EDITOR
+                        } else {
+                            state.compactRoute
+                        },
+                    )
+                }
+                return true
+            }
+            val targetDetail = targetId?.let { runCatching { repository.getItem(it) }.getOrNull() }
+            if (targetId != null && !isItemSelectable(targetDetail, latest.trashOnly)) {
+                _uiState.update { state ->
+                    state.copy(
+                        splitPaneOrientation = SplitPaneOrientation.NONE,
+                        activeSplitPaneIndex = 0,
+                        secondaryPaneItemId = null,
+                        secondaryPaneDetail = null,
+                    )
+                }
+                return false
+            }
+            cancelRemoteItemResolution()
+            val applied = try {
+                applyOpenedItemDetail(targetDetail, recordHistory = false)
+            } catch (err: Throwable) {
+                _uiState.update { it.copy(lastError = err.message ?: "Failed to switch split pane") }
+                false
+            }
+            if (!applied) {
+                return false
+            }
+            _uiState.update { state ->
+                state.copy(
+                    activeSplitPaneIndex = nextPaneIndex,
+                    secondaryPaneItemId = previousActiveId,
+                    secondaryPaneDetail = previousActiveDetail,
+                    focusedPane = WorkspacePaneFocus.EDITOR,
+                    focusRequestToken = state.focusRequestToken + 1L,
+                    isGraphVisible = false,
+                )
+            }
+            return true
+        }
     }
 
     fun applyEditorFormattingCommand(commandId: String, argsJson: String? = null): Boolean {
@@ -5486,6 +6099,13 @@ class TypicaWorkspaceState(
             "nav.focus_inspector" -> focusPane(WorkspacePaneFocus.INSPECTOR)
             "nav.back" -> navigateBack()
             "nav.forward" -> navigateForward()
+            "nav.next_tab", "emacs.switch_buffer" -> cycleTab(forward = true)
+            "nav.prev_tab" -> cycleTab(forward = false)
+            "nav.close_tab", "emacs.kill_buffer" -> closeTab()
+            "emacs.split_window_below" -> splitWindow(SplitPaneOrientation.BELOW)
+            "emacs.split_window_right" -> splitWindow(SplitPaneOrientation.RIGHT)
+            "emacs.delete_other_windows" -> deleteOtherWindows()
+            "emacs.other_window" -> otherWindow()
             "nav.quick_open", "nav.search" -> focusWorkspaceSearch()
             "editor.toggle_bold",
             "editor.toggle_italic",
@@ -6216,6 +6836,12 @@ class TypicaWorkspaceState(
                     lastError = null,
                     navigationBackStack = emptyList(),
                     navigationForwardStack = emptyList(),
+                    openTabItemIds = emptyList(),
+                    tabTitlesByItemId = emptyMap(),
+                    splitPaneOrientation = SplitPaneOrientation.NONE,
+                    activeSplitPaneIndex = 0,
+                    secondaryPaneItemId = null,
+                    secondaryPaneDetail = null,
                     focusedPane = null,
                     isSearchFocused = false,
                 )
@@ -6392,6 +7018,14 @@ class TypicaWorkspaceState(
             } else {
                 refreshedDetail
             }
+            val refreshedSecondary = current.secondaryPaneItemId?.let { runCatching { repository.getItem(it) }.getOrNull() }
+            val refreshedTabTitles = current.tabTitlesByItemId.toMutableMap()
+            for (tabId in current.openTabItemIds) {
+                val tabDetail = runCatching { repository.getItem(tabId) }.getOrNull()
+                if (tabDetail != null && !tabDetail.item.decryptionLocked) {
+                    refreshedTabTitles[tabId] = tabDetail.item.title
+                }
+            }
             val refreshExportAfterUnlock = current.isExportSheetVisible && nextDetail != null
             if (refreshExportAfterUnlock) {
                 cancelExportPreparation()
@@ -6412,6 +7046,8 @@ class TypicaWorkspaceState(
                     isSearchingRemote = if (preserveRemoteHits) true else it.isSearchingRemote,
                     selectedItemDetail = nextDetail,
                     editorDraft = nextDraft,
+                    tabTitlesByItemId = refreshedTabTitles,
+                    secondaryPaneDetail = refreshedSecondary ?: it.secondaryPaneDetail,
                     vaultUnlocked = isUnlockedNow,
                     revisionError = null,
                     preparedExport = if (refreshExportAfterUnlock) null else it.preparedExport,
@@ -6495,6 +7131,24 @@ class TypicaWorkspaceState(
                 allowVault = false,
             )
             val keptGraphIds = sanitizedFilteredGraph.nodes.mapTo(mutableSetOf()) { it.id }
+            val nextTabTitles = current.tabTitlesByItemId.toMutableMap()
+            for (tabId in current.openTabItemIds) {
+                if (repository.isItemVaultIsolated(tabId)) {
+                    nextTabTitles.remove(tabId)
+                }
+            }
+            val activeSplitLocked = nextDraft.isLocked ||
+                (activeId != null && repository.isItemVaultIsolated(activeId) && !isUnlockedNow)
+            val secondaryId = current.secondaryPaneItemId
+            val secondarySplitLocked = secondaryId != null &&
+                repository.isItemVaultIsolated(secondaryId) &&
+                !isUnlockedNow
+            val collapseSplit = activeSplitLocked || secondarySplitLocked
+            val nextSecondaryDetail = if (!collapseSplit && secondaryId != null) {
+                runCatching { repository.getItem(secondaryId) }.getOrNull()
+            } else {
+                null
+            }
             _uiState.update {
                 it.copy(
                     items = refreshedItems,
@@ -6517,6 +7171,11 @@ class TypicaWorkspaceState(
                     isRestoringRevision = false,
                     revisionError = null,
                     editorDraft = nextDraft,
+                    tabTitlesByItemId = nextTabTitles,
+                    splitPaneOrientation = if (collapseSplit) SplitPaneOrientation.NONE else it.splitPaneOrientation,
+                    activeSplitPaneIndex = if (collapseSplit) 0 else it.activeSplitPaneIndex,
+                    secondaryPaneItemId = if (collapseSplit) null else it.secondaryPaneItemId,
+                    secondaryPaneDetail = if (collapseSplit) null else nextSecondaryDetail,
                     vaultUnlocked = isUnlockedNow,
                     isExportSheetVisible = if (nextDraft.isLocked) false else it.isExportSheetVisible,
                     isPreparingExport = false,
@@ -6915,6 +7574,28 @@ class TypicaWorkspaceState(
             val customThemes = runCatching { repository.loadCustomThemes() }.getOrDefault(emptyList())
             val cachedConfigs = runCatching { repository.listCachedConfigs() }.getOrDefault(emptyList())
             val cachedPolicy = runCatching { repository.getCachedAiGlobalEnabled() }.getOrNull()
+            val validOpenTabs = mutableListOf<String>()
+            val refreshedTabTitles = current.tabTitlesByItemId.toMutableMap()
+            val prunedTabIds = mutableSetOf<String>()
+            for (tabId in current.openTabItemIds) {
+                val tabDetail = runCatching { repository.getItem(tabId) }.getOrNull()
+                if (isItemSelectable(tabDetail, current.trashOnly)) {
+                    validOpenTabs.add(tabId)
+                    if (tabDetail != null && !tabDetail.item.decryptionLocked) {
+                        refreshedTabTitles[tabId] = tabDetail.item.title
+                    } else {
+                        refreshedTabTitles.remove(tabId)
+                    }
+                } else {
+                    prunedTabIds.add(tabId)
+                    refreshedTabTitles.remove(tabId)
+                }
+            }
+            val secondaryId = current.secondaryPaneItemId
+            val secondaryDetail = secondaryId?.let { runCatching { repository.getItem(it) }.getOrNull() }
+            val activeDisappeared = selectedId != null && !isItemSelectable(refreshedDetail, current.trashOnly)
+            val secondaryDisappeared = secondaryId != null && !isItemSelectable(secondaryDetail, current.trashOnly)
+            val collapseSplitOnSync = activeDisappeared || secondaryDisappeared
             val resolvedKeymapMode = repository.resolveConfiguredKeymapMode(snap.keymapMode)
             val keymapModeEntry = runCatching { repository.getCachedConfig(TypicaRepository.KEYMAP_MODE_REMOTE_CONFIG_KEY) }.getOrNull()
             val keymapOverridesEntry = resolveKeymapOverridesEntryForApproval()
@@ -7010,6 +7691,20 @@ class TypicaWorkspaceState(
                     outboxPending = outboxPending,
                     lastSyncedSeq = lastSyncedSeq,
                     isSyncing = if (clearSyncing) false else latest.isSyncing,
+                    openTabItemIds = validOpenTabs,
+                    tabTitlesByItemId = refreshedTabTitles,
+                    navigationBackStack = trimAdjacentTopHistory(
+                        filteringHistorySet(latest.navigationBackStack, prunedTabIds),
+                        if (canApplyRefreshedNote) refreshedDetail?.item?.id else latest.selectedItemId,
+                    ),
+                    navigationForwardStack = trimAdjacentTopHistory(
+                        filteringHistorySet(latest.navigationForwardStack, prunedTabIds),
+                        if (canApplyRefreshedNote) refreshedDetail?.item?.id else latest.selectedItemId,
+                    ),
+                    splitPaneOrientation = if (collapseSplitOnSync) SplitPaneOrientation.NONE else latest.splitPaneOrientation,
+                    activeSplitPaneIndex = if (collapseSplitOnSync) 0 else latest.activeSplitPaneIndex,
+                    secondaryPaneItemId = if (collapseSplitOnSync) null else latest.secondaryPaneItemId,
+                    secondaryPaneDetail = if (collapseSplitOnSync) null else secondaryDetail,
                     syncError = null,
                 )
             }
@@ -7141,6 +7836,16 @@ class TypicaWorkspaceState(
                     selectedItemDetail = updated,
                     editorDraft = state.editorDraft.copy(baseRevision = updated.item.revision),
                     outboxPending = outbox,
+                    tabTitlesByItemId = if (!updated.item.decryptionLocked) {
+                        state.tabTitlesByItemId + (updated.item.id to updated.item.title)
+                    } else {
+                        state.tabTitlesByItemId - updated.item.id
+                    },
+                    secondaryPaneDetail = if (state.secondaryPaneItemId == updated.item.id) {
+                        updated
+                    } else {
+                        state.secondaryPaneDetail
+                    },
                     lastError = null,
                 )
             }
@@ -7255,6 +7960,16 @@ class TypicaWorkspaceState(
                     compactRoute = nextCompactRoute,
                     exportFormat = restoredPendingExport?.format ?: current.exportFormat,
                     pendingExportRequest = restoredPendingExport,
+                    openTabItemIds = if (lastDetail != null) listOf(lastDetail.item.id) else emptyList(),
+                    tabTitlesByItemId = if (lastDetail != null && !lastDetail.item.decryptionLocked) {
+                        mapOf(lastDetail.item.id to lastDetail.item.title)
+                    } else {
+                        emptyMap()
+                    },
+                    splitPaneOrientation = SplitPaneOrientation.NONE,
+                    activeSplitPaneIndex = 0,
+                    secondaryPaneItemId = null,
+                    secondaryPaneDetail = null,
                     lastError = restoredError,
                 )
             }
@@ -7354,6 +8069,24 @@ class TypicaWorkspaceState(
                 } else {
                     current.compactRoute
                 }
+                val validTabs = if (current.trashOnly && !trashOnly) {
+                    current.openTabItemIds.filter { tabId ->
+                        isItemSelectable(runCatching { repository.getItem(tabId) }.getOrNull(), false)
+                    }
+                } else {
+                    current.openTabItemIds
+                }
+                val prunedIds = current.openTabItemIds.toSet() - validTabs.toSet()
+                val nextSecondaryId = current.secondaryPaneItemId
+                val activePruned = current.trashOnly &&
+                    !trashOnly &&
+                    current.selectedItemId != null &&
+                    !isItemSelectable(runCatching { repository.getItem(current.selectedItemId) }.getOrNull(), false)
+                val secondaryPruned = current.trashOnly &&
+                    !trashOnly &&
+                    nextSecondaryId != null &&
+                    !isItemSelectable(runCatching { repository.getItem(nextSecondaryId) }.getOrNull(), false)
+                val collapseSplit = activePruned || secondaryPruned
                 current.copy(
                     selectedFolderId = folderId,
                     selectedTagName = tagName,
@@ -7374,6 +8107,28 @@ class TypicaWorkspaceState(
                     listScrollIndex = 0,
                     listScrollOffsetPx = 0,
                     compactRoute = nextRoute,
+                    openTabItemIds = validTabs,
+                    tabTitlesByItemId = current.tabTitlesByItemId - prunedIds,
+                    navigationBackStack = if (prunedIds.isEmpty()) {
+                        current.navigationBackStack
+                    } else {
+                        trimAdjacentTopHistory(
+                            filteringHistorySet(current.navigationBackStack, prunedIds),
+                            current.selectedItemId,
+                        )
+                    },
+                    navigationForwardStack = if (prunedIds.isEmpty()) {
+                        current.navigationForwardStack
+                    } else {
+                        trimAdjacentTopHistory(
+                            filteringHistorySet(current.navigationForwardStack, prunedIds),
+                            current.selectedItemId,
+                        )
+                    },
+                    splitPaneOrientation = if (collapseSplit) SplitPaneOrientation.NONE else current.splitPaneOrientation,
+                    activeSplitPaneIndex = if (collapseSplit) 0 else current.activeSplitPaneIndex,
+                    secondaryPaneItemId = if (collapseSplit) null else current.secondaryPaneItemId,
+                    secondaryPaneDetail = if (collapseSplit) null else current.secondaryPaneDetail,
                     lastError = null,
                 )
             } catch (err: Throwable) {
@@ -7620,6 +8375,16 @@ class TypicaWorkspaceState(
                         revisionError = null,
                         editorDraft = nextDraft,
                         outboxPending = outbox,
+                        tabTitlesByItemId = if (!restored.item.decryptionLocked) {
+                            state.tabTitlesByItemId + (restored.item.id to restored.item.title)
+                        } else {
+                            state.tabTitlesByItemId - restored.item.id
+                        },
+                        secondaryPaneDetail = if (state.secondaryPaneItemId == restored.item.id) {
+                            restored
+                        } else {
+                            state.secondaryPaneDetail
+                        },
                         aiIndexStatus = null,
                         lastAiReindexResult = null,
                         isAiStatusLoading = state.isInspectorVisible && !isVaultExcluded && state.syncConfigured,
