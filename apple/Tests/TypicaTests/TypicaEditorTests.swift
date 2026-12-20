@@ -569,6 +569,14 @@ final class TypicaEditorTests: XCTestCase {
         XCTAssertEqual(mx.invocations.first?.commandId, "emacs.execute_extended_command")
         XCTAssertTrue(workspaceCommands.contains("emacs.execute_extended_command"))
 
+        let isearchForward = try executor.handleKey(HardwareKeyInput(key: "s", ctrl: true), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(isearchForward.invocations.first?.commandId, "emacs.isearch_forward")
+        XCTAssertTrue(workspaceCommands.contains("emacs.isearch_forward"))
+
+        let isearchBackward = try executor.handleKey(HardwareKeyInput(key: "r", ctrl: true), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(isearchBackward.invocations.first?.commandId, "emacs.isearch_backward")
+        XCTAssertTrue(workspaceCommands.contains("emacs.isearch_backward"))
+
         let overridesJson = "{\"version\":1,\"presets\":{\"emacs\":{\"bindings\":[{\"keys\":\"Ctrl+Alt+t\",\"command\":\"editor.insert_link\",\"args\":{\"text\":\"Typica\",\"url\":\"https://example.com\"}}]}}}"
         try coordinator.setOverridesJson(overridesJson)
         target.text = ""

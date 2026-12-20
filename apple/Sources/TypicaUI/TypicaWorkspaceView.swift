@@ -1891,6 +1891,11 @@ public struct TypicaWorkspaceView: View {
                 isEditorFindFieldFocused = true
             }
         }
+        .onChange(of: layout.editorFindFocusToken) { _, _ in
+            if layout.isEditorFindPresented {
+                isEditorFindFieldFocused = true
+            }
+        }
     }
 
     private var inspectorView: some View {

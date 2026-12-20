@@ -802,4 +802,147 @@ final class WorkspaceCommandEditorWiringTests: XCTestCase {
         XCTAssertFalse(undoManager.canUndo)
         #endif
     }
+
+    func testEmacsIsearchForwardAndBackwardOpenFocusAdvanceAndFallback() throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        ctx.layout.openCommandPalette()
+        ctx.dispatcher.execute(commandId: "emacs.isearch_forward")
+        XCTAssertFalse(ctx.layout.isEditorFindPresented)
+        XCTAssertTrue(ctx.layout.isSearchFocused)
+        XCTAssertFalse(ctx.layout.isCommandPalettePresented)
+
+        ctx.layout.isSearchFocused = false
+        ctx.dispatcher.execute(commandId: "emacs.isearch_backward")
+        XCTAssertFalse(ctx.layout.isEditorFindPresented)
+        XCTAssertTrue(ctx.layout.isSearchFocused)
+
+        let imageItem = try ctx.store.createItem(title: "Photo", content: "", kind: .image)
+        XCTAssertTrue(ctx.dispatcher.selectItem(imageItem.item.id))
+        ctx.layout.isSearchFocused = false
+        ctx.dispatcher.execute(commandId: "emacs.isearch_forward")
+        XCTAssertFalse(ctx.layout.isEditorFindPresented)
+        XCTAssertTrue(ctx.layout.isSearchFocused)
+
+        ctx.layout.isSearchFocused = false
+        ctx.dispatcher.execute(commandId: "emacs.isearch_backward")
+        XCTAssertFalse(ctx.layout.isEditorFindPresented)
+        XCTAssertTrue(ctx.layout.isSearchFocused)
+
+        let note = try ctx.store.createItem(
+            title: "Isearch Note",
+            content: "alpha mid alpha tail alpha",
+            kind: .markdown
+        )
+        XCTAssertTrue(ctx.dispatcher.selectItem(note.item.id))
+        ctx.layout.isEditorFocused = true
+
+        let initialFocusToken = ctx.layout.editorFindFocusToken
+        let initialRevealToken = ctx.layout.editorFindRevealToken
+        ctx.layout.openCommandPalette()
+        ctx.dispatcher.execute(commandId: "emacs.isearch_forward")
+        XCTAssertTrue(ctx.layout.isEditorFindPresented)
+        XCTAssertFalse(ctx.layout.isEditorReplacePresented)
+        XCTAssertFalse(ctx.layout.isEditorFocused)
+        XCTAssertFalse(ctx.layout.isSearchFocused)
+        XCTAssertFalse(ctx.layout.isCommandPalettePresented)
+        XCTAssertGreaterThan(ctx.layout.editorFindFocusToken, initialFocusToken)
+        XCTAssertGreaterThan(ctx.layout.editorFindRevealToken, initialRevealToken)
+
+        ctx.layout.isEditorFocused = true
+        let emptyFocusToken = ctx.layout.editorFindFocusToken
+        ctx.dispatcher.execute(commandId: "emacs.isearch_backward")
+        XCTAssertTrue(ctx.layout.isEditorFindPresented)
+        XCTAssertFalse(ctx.layout.isEditorReplacePresented)
+        XCTAssertFalse(ctx.layout.isEditorFocused)
+        XCTAssertGreaterThan(ctx.layout.editorFindFocusToken, emptyFocusToken)
+
+        ctx.layout.updateEditorFindQuery("alpha")
+        XCTAssertEqual(ctx.layout.editorFindMatchCount, 3)
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 0, length: 5))
+
+        let focusTokenBeforeNext = ctx.layout.editorFindFocusToken
+        ctx.dispatcher.execute(commandId: "emacs.isearch_forward")
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 10, length: 5))
+        XCTAssertEqual(ctx.layout.editorSelectionStart, 10)
+        XCTAssertEqual(ctx.layout.editorSelectionLength, 5)
+        XCTAssertEqual(ctx.layout.editorFindFocusToken, focusTokenBeforeNext)
+        XCTAssertFalse(ctx.layout.isEditorReplacePresented)
+
+        ctx.dispatcher.execute(commandId: "emacs.isearch_forward")
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 21, length: 5))
+
+        ctx.dispatcher.execute(commandId: "emacs.isearch_backward")
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 10, length: 5))
+
+        ctx.dispatcher.execute(commandId: "emacs.isearch_backward")
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 0, length: 5))
+
+        ctx.dispatcher.execute(commandId: "emacs.isearch_backward")
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 21, length: 5))
+
+        ctx.layout.closeEditorFind()
+        XCTAssertFalse(ctx.layout.isEditorFindPresented)
+        ctx.layout.isEditorFocused = true
+        let reopenFocusToken = ctx.layout.editorFindFocusToken
+        ctx.dispatcher.execute(commandId: "emacs.isearch_backward")
+        XCTAssertTrue(ctx.layout.isEditorFindPresented)
+        XCTAssertFalse(ctx.layout.isEditorReplacePresented)
+        XCTAssertFalse(ctx.layout.isEditorFocused)
+        XCTAssertGreaterThan(ctx.layout.editorFindFocusToken, reopenFocusToken)
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 21, length: 5))
+    }
+
+    func testEmacsIsearchVaultAndAppLockGuards() throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        _ = try ctx.bridge.setupVault(passphrase: "correct horse battery staple")
+        let vaultFolder = try ctx.store.createFolder(name: "Vault", isVault: true)
+        let secret = try ctx.store.createItem(
+            title: "Secret",
+            content: "secret needle secret",
+            folderId: vaultFolder.id,
+            encrypt: true
+        )
+        XCTAssertTrue(ctx.dispatcher.selectItem(secret.item.id))
+
+        ctx.dispatcher.execute(commandId: "emacs.isearch_forward")
+        XCTAssertTrue(ctx.layout.isEditorFindPresented)
+        ctx.layout.updateEditorFindQuery("needle")
+        XCTAssertEqual(ctx.layout.editorFindMatchCount, 1)
+
+        ctx.dispatcher.execute(commandId: "app.lock_vault")
+        XCTAssertTrue(ctx.layout.editorDraftLocked)
+        XCTAssertFalse(ctx.layout.isEditorFindPresented)
+
+        ctx.layout.isSearchFocused = false
+        let vaultFocusToken = ctx.layout.editorFindFocusToken
+        ctx.dispatcher.execute(commandId: "emacs.isearch_forward")
+        XCTAssertFalse(ctx.layout.isEditorFindPresented)
+        XCTAssertTrue(ctx.layout.isSearchFocused)
+        XCTAssertEqual(ctx.layout.editorFindFocusToken, vaultFocusToken)
+
+        ctx.layout.isSearchFocused = false
+        ctx.dispatcher.execute(commandId: "emacs.isearch_backward")
+        XCTAssertFalse(ctx.layout.isEditorFindPresented)
+        XCTAssertTrue(ctx.layout.isSearchFocused)
+        XCTAssertEqual(ctx.layout.editorFindFocusToken, vaultFocusToken)
+
+        let plain = try ctx.store.createItem(title: "Plain", content: "plain needle", kind: .markdown)
+        XCTAssertTrue(ctx.dispatcher.selectItem(plain.item.id))
+        ctx.layout.isSearchFocused = false
+        try ctx.store.setLocalPin("1234")
+        ctx.dispatcher.execute(commandId: "app.lock_app")
+        XCTAssertTrue(ctx.store.isAppLocked)
+
+        let appLockFocusToken = ctx.layout.editorFindFocusToken
+        ctx.dispatcher.execute(commandId: "emacs.isearch_forward")
+        ctx.dispatcher.execute(commandId: "emacs.isearch_backward")
+        XCTAssertFalse(ctx.layout.isEditorFindPresented)
+        XCTAssertFalse(ctx.layout.isEditorReplacePresented)
+        XCTAssertFalse(ctx.layout.isSearchFocused)
+        XCTAssertEqual(ctx.layout.editorFindFocusToken, appLockFocusToken)
+    }
 }
