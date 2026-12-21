@@ -1,6 +1,9 @@
 import Foundation
 import TypicaAuth
 import TypicaCore
+#if os(macOS)
+import TypicaShareExtension
+#endif
 
 @MainActor
 public struct WorkspaceCommandDispatcher {
@@ -381,6 +384,120 @@ public struct WorkspaceCommandDispatcher {
         store.selectFolder(folderId)
         layout.selectFolder(folderId)
     }
+
+    #if os(macOS)
+    @discardableResult
+    public func beginCollection() -> MacCollectionSession? {
+        guard !store.isAppLocked, !layout.hasPresentedModal else { return nil }
+        let destination: MacCollectionSession.Destination
+        if let folderId = store.selectedFolderId {
+            destination = store.isFolderVaultIsolated(folderId) ? .unspecified : .folder(folderId)
+        } else {
+            destination = .root
+        }
+        let session = MacCollectionSession(destination: destination)
+        layout.collectionSession = session
+        return session
+    }
+
+    typealias PreparedCollection = (
+        ingestion: ShareIngestionCoordinator,
+        content: ShareIngestionCoordinator.PreparedIngestion
+    )
+
+    static func prepareCollection(
+        bridge: TypicaWorkspaceBridge,
+        payload: ShareIngestionPayload,
+        title: String
+    ) async throws -> PreparedCollection {
+        let task = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            let ingestion = try ShareIngestionCoordinator(
+                bridge: bridge,
+                containerBaseURL: bridge.blobsDirectoryURL.deletingLastPathComponent()
+            )
+            return (ingestion, try ingestion.prepareIngestion(payload, titleOverride: title))
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    func saveCollection(
+        _ session: MacCollectionSession,
+        prepare: @MainActor (TypicaWorkspaceBridge, ShareIngestionPayload, String) async throws -> PreparedCollection
+            = WorkspaceCommandDispatcher.prepareCollection
+    ) async throws -> (item: WorkspaceItemDetail, opened: Bool, uploadStagingError: String?) {
+        guard session.isCurrent(store: store, layout: layout), !session.isSaved, !session.isSaving else {
+            throw WorkspaceError.invalidInput("This collection sheet cannot save another item.")
+        }
+        let destination = session.destination
+        try validateCollectionDestination(destination)
+
+        let payload = try session.payloadForSave()
+        let tags = session.tags.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        session.isSaving = true
+        defer { session.isSaving = false }
+        let prepared = try await prepare(store.bridge, payload, session.title)
+
+        try Task.checkCancellation()
+        guard session.isCurrent(store: store, layout: layout), session.destination == destination else {
+            throw WorkspaceError.invalidInput("The collection sheet or folder changed before saving.")
+        }
+        try validateCollectionDestination(destination)
+        let folderId = session.folderId
+        let item = try prepared.ingestion.createPreparedItem(
+            prepared.content,
+            folderId: folderId,
+            tagNames: tags,
+            actor: "owner",
+            recoverPersistedItem: true
+        )
+        session.isSaved = true
+
+        let uploadStagingError = await Task.detached(priority: .utility) { () -> String? in
+            do {
+                try prepared.ingestion.publishUploadManifest(for: prepared.content)
+                return nil
+            } catch {
+                return error.localizedDescription
+            }
+        }.value
+
+        guard !store.isAppLocked else { return (item, false, uploadStagingError) }
+        let canOpen = !Task.isCancelled && session.isCurrent(store: store, layout: layout)
+            && commitPendingDraftIfNeeded()
+        store.refreshAfterLocalIngestion()
+        if canOpen {
+            store.performSearch("")
+            selectFolder(folderId)
+        }
+        let opened = canOpen && selectItem(item.item.id)
+        if opened && uploadStagingError == nil { layout.collectionSession = nil }
+        return (item, opened, uploadStagingError)
+    }
+
+    private func validateCollectionDestination(_ destination: MacCollectionSession.Destination) throws {
+        guard destination != .unspecified else {
+            throw WorkspaceError.invalidInput("Choose a destination outside the Privacy Vault.")
+        }
+        guard case .folder(let folderId) = destination else { return }
+        let folders = Dictionary(uniqueKeysWithValues: try store.bridge.listFolders().map { ($0.id, $0) })
+        var ancestorId: String? = folderId
+        var visited: Set<String> = []
+        while let id = ancestorId {
+            guard visited.insert(id).inserted, let folder = folders[id], !folder.isVault else {
+                throw WorkspaceError.invalidInput("Choose an available folder outside the Privacy Vault.")
+            }
+            ancestorId = folder.parentId
+        }
+    }
+    #endif
 
     @discardableResult
     public func submitQuickCapture(text: String, kind: ItemKind = .markdown) -> Bool {
