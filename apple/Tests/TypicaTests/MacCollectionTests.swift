@@ -26,6 +26,19 @@ final class MacCollectionTests: XCTestCase {
         try await body(base, store, layout, dispatcher)
     }
 
+    private func assertSaveRejected(
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ save: @MainActor () async throws -> Void
+    ) async {
+        do {
+            try await save()
+            XCTFail("Expected collection to be rejected", file: file, line: line)
+        } catch {
+            return
+        }
+    }
+
     func testLinkUsesCurrentFolderAndExplicitTagsAndCommitsTheDraft() async throws {
         try await withWorkspace { _, store, layout, dispatcher in
             let folder = try store.createFolder(name: "Trial")
@@ -37,7 +50,7 @@ final class MacCollectionTests: XCTestCase {
             session.link = " https://example.org/reading "
             session.title = " Reading "
             session.tags = "trial, reading"
-            let result = try dispatcher.saveCollection(session)
+            let result = try await dispatcher.saveCollection(session)
             XCTAssertEqual(result.item.item.kind, .link)
             XCTAssertEqual(result.item.item.title, "Reading")
             XCTAssertEqual(result.item.item.folderId, folder.id)
@@ -49,7 +62,7 @@ final class MacCollectionTests: XCTestCase {
             XCTAssertTrue(result.opened)
             XCTAssertEqual(store.syncStatus.outboxPending, try store.bridge.outboxPendingCount())
             XCTAssertEqual(layout.selectedItemId, result.item.item.id)
-            XCTAssertThrowsError(try dispatcher.saveCollection(session))
+            await assertSaveRejected { _ = try await dispatcher.saveCollection(session) }
             XCTAssertEqual(store.items.count, 2)
         }
     }
@@ -68,7 +81,7 @@ final class MacCollectionTests: XCTestCase {
                 let session = try XCTUnwrap(dispatcher.beginCollection())
                 session.source = .file
                 await session.loadFile(source, store: store, layout: layout)
-                let result = try dispatcher.saveCollection(session)
+                let result = try await dispatcher.saveCollection(session)
                 XCTAssertEqual(result.item.item.kind, kind)
                 XCTAssertEqual(result.item.item.title, filename)
                 try FileManager.default.removeItem(at: source)
@@ -91,11 +104,11 @@ final class MacCollectionTests: XCTestCase {
             layout.editorContentDraft = "Unsaved"
             let session = try XCTUnwrap(dispatcher.beginCollection())
             session.link = "file:///example"
-            XCTAssertThrowsError(try dispatcher.saveCollection(session))
+            await assertSaveRejected { _ = try await dispatcher.saveCollection(session) }
             let stagedPath = base.appendingPathComponent("staged-blobs")
             try Data().write(to: stagedPath)
             session.link = "https://example.org"
-            XCTAssertThrowsError(try dispatcher.saveCollection(session))
+            await assertSaveRejected { _ = try await dispatcher.saveCollection(session) }
             session.source = .file
             await session.loadFile(base, store: store, layout: layout)
             XCTAssertNotNil(session.fileError)
@@ -106,7 +119,7 @@ final class MacCollectionTests: XCTestCase {
                 return .file(data: Data([1]), filename: "discard.bin", mimeType: "application/octet-stream", notes: nil)
             }
             XCTAssertNil(session.filePayload)
-            XCTAssertThrowsError(try dispatcher.saveCollection(session))
+            await assertSaveRejected { _ = try await dispatcher.saveCollection(session) }
             XCTAssertEqual(layout.editorContentDraft, "Unsaved")
             XCTAssertTrue(layout.isEditorDraftDirty)
             XCTAssertEqual(layout.selectedItemId, note.item.id)
@@ -125,9 +138,9 @@ final class MacCollectionTests: XCTestCase {
             XCTAssertEqual(session.destination, .unspecified)
             session.link = "https://example.org"
             let pending = try store.bridge.outboxPendingCount()
-            XCTAssertThrowsError(try dispatcher.saveCollection(session))
+            await assertSaveRejected { _ = try await dispatcher.saveCollection(session) }
             session.destination = .folder(child.id)
-            XCTAssertThrowsError(try dispatcher.saveCollection(session))
+            await assertSaveRejected { _ = try await dispatcher.saveCollection(session) }
             session.source = .file
             await session.loadFile(base, store: store, layout: layout) { _ in
                 try store.lockApp()
@@ -136,9 +149,61 @@ final class MacCollectionTests: XCTestCase {
                 return .file(data: Data([1]), filename: "discard.bin", mimeType: "application/octet-stream", notes: nil)
             }
             XCTAssertNil(session.filePayload)
-            XCTAssertThrowsError(try dispatcher.saveCollection(session))
+            await assertSaveRejected { _ = try await dispatcher.saveCollection(session) }
             XCTAssertEqual(try store.bridge.outboxPendingCount(), pending)
             XCTAssertTrue(store.items.isEmpty)
+        }
+    }
+
+    func testLockAndUnlockAfterPreparationRejectsCommitAndDuplicateSave() async throws {
+        try await withWorkspace { base, store, layout, dispatcher in
+            try store.setLocalPin("2468")
+            let pending = try store.bridge.outboxPendingCount()
+            let session = try XCTUnwrap(dispatcher.beginCollection())
+            session.source = .file
+            await session.loadFile(base, store: store, layout: layout) { _ in
+                .file(data: Data([7, 8]), filename: "trial.bin", mimeType: "application/octet-stream", notes: nil)
+            }
+
+            await assertSaveRejected {
+                _ = try await dispatcher.saveCollection(session) { bridge, payload, title in
+                    let prepared = try await WorkspaceCommandDispatcher.prepareCollection(
+                        bridge: bridge, payload: payload, title: title
+                    )
+                    await self.assertSaveRejected { _ = try await dispatcher.saveCollection(session) }
+                    try store.lockApp()
+                    XCTAssertTrue(try store.unlockAppWithPin("2468"))
+                    return prepared
+                }
+            }
+            XCTAssertTrue(store.items.isEmpty)
+            XCTAssertEqual(try store.bridge.outboxPendingCount(), pending)
+            XCTAssertTrue(try ShareIngestionCoordinator.pendingStagedBlobs(containerBaseURL: base).isEmpty)
+        }
+    }
+
+    func testFolderRemovedDuringPreparationIsRejected() async throws {
+        try await withWorkspace { base, store, layout, dispatcher in
+            let folder = try store.createFolder(name: "Trial")
+            dispatcher.selectFolder(folder.id)
+            let session = try XCTUnwrap(dispatcher.beginCollection())
+            session.source = .file
+            await session.loadFile(base, store: store, layout: layout) { _ in
+                .file(data: Data([7, 8]), filename: "trial.bin", mimeType: "application/octet-stream", notes: nil)
+            }
+
+            await assertSaveRejected {
+                _ = try await dispatcher.saveCollection(session) { bridge, payload, title in
+                    let prepared = try await WorkspaceCommandDispatcher.prepareCollection(
+                        bridge: bridge, payload: payload, title: title
+                    )
+                    try store.deleteFolder(id: folder.id)
+                    return prepared
+                }
+            }
+            XCTAssertFalse(session.isSaved)
+            XCTAssertTrue(store.items.isEmpty)
+            XCTAssertTrue(try ShareIngestionCoordinator.pendingStagedBlobs(containerBaseURL: base).isEmpty)
         }
     }
 
@@ -178,12 +243,12 @@ final class MacCollectionTests: XCTestCase {
                 .file(data: bytes, filename: "trial.bin", mimeType: "application/octet-stream", notes: nil)
             }
 
-            let captured = try dispatcher.saveCollection(session)
+            let captured = try await dispatcher.saveCollection(session)
             XCTAssertTrue(session.isSaved)
             XCTAssertNotNil(captured.uploadStagingError)
             XCTAssertEqual(try store.bridge.getCachedBlob(sha256: sha), bytes)
             XCTAssertEqual(try store.bridge.getItem(id: captured.item.item.id), captured.item)
-            XCTAssertThrowsError(try dispatcher.saveCollection(session))
+            await assertSaveRejected { _ = try await dispatcher.saveCollection(session) }
             XCTAssertEqual(store.items.count, 1)
         }
     }
@@ -198,7 +263,7 @@ final class MacCollectionTests: XCTestCase {
             )
             let session = try XCTUnwrap(dispatcher.beginCollection())
             session.link = "https://example.org"
-            let result = try dispatcher.saveCollection(session)
+            let result = try await dispatcher.saveCollection(session)
             XCTAssertFalse(result.opened)
             XCTAssertEqual(layout.selectedItemId, note.item.id)
             XCTAssertEqual(store.selectedItemId, note.item.id)

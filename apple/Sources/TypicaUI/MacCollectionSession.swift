@@ -27,6 +27,7 @@ public final class MacCollectionSession: Identifiable {
     private(set) var filePayload: ShareIngestionPayload?
     private(set) var fileError: String?
     private(set) var isReadingFile = false
+    var isSaving = false
     var isSaved = false
 
     var folderId: String? {

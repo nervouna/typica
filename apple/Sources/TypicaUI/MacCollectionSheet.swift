@@ -11,6 +11,7 @@ struct MacCollectionSheet: View {
 
     @State private var isPickingFile = false
     @State private var fileURL: URL?
+    @State private var saveRequested = false
     @State private var message: String?
     @FocusState private var isLinkFocused: Bool
 
@@ -18,11 +19,14 @@ struct MacCollectionSheet: View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Collect into Typica")
                 .font(.title2)
-            if session.isSaved {
+            if session.isSaved && !session.isSaving {
                 Text(message ?? "Saved to the workspace.")
             } else {
-                fields
-                if let error = message ?? (session.source == .file ? session.fileError : nil) {
+                fields.disabled(saveRequested || session.isSaving)
+                if session.isSaving {
+                    ProgressView("Saving…")
+                        .controlSize(.small)
+                } else if let error = message ?? (session.source == .file ? session.fileError : nil) {
                     Text(error)
                         .foregroundStyle(.red)
                 }
@@ -35,10 +39,13 @@ struct MacCollectionSheet: View {
                 .keyboardShortcut(.cancelAction)
                 if !session.isSaved {
                     Button("Save") {
-                        save()
+                        saveRequested = true
                     }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(session.isReadingFile || !session.isCurrent(store: store, layout: layout))
+                    .disabled(
+                        saveRequested || session.isSaving || session.isReadingFile
+                            || !session.isCurrent(store: store, layout: layout)
+                    )
                 }
             }
         }
@@ -65,6 +72,12 @@ struct MacCollectionSheet: View {
                 if !Task.isCancelled {
                     self.fileURL = nil
                 }
+            }
+        }
+        .task(id: saveRequested) {
+            if saveRequested {
+                await save()
+                saveRequested = false
             }
         }
     }
@@ -114,9 +127,10 @@ struct MacCollectionSheet: View {
         .formStyle(.columns)
     }
 
-    private func save() {
+    private func save() async {
         do {
-            let result = try WorkspaceCommandDispatcher(store: store, layout: layout).saveCollection(session)
+            let result = try await WorkspaceCommandDispatcher(store: store, layout: layout).saveCollection(session)
+            guard session.isCurrent(store: store, layout: layout), !Task.isCancelled else { return }
             var confirmation = "Saved “\(result.item.item.title)”."
             if !result.opened {
                 confirmation += " The current note is still open."
@@ -127,6 +141,7 @@ struct MacCollectionSheet: View {
             }
             message = confirmation
         } catch {
+            guard session.isCurrent(store: store, layout: layout), !Task.isCancelled else { return }
             message = error.localizedDescription
         }
     }
