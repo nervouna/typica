@@ -178,6 +178,41 @@ export function readRepoVersions(repoRoot) {
   };
 }
 
+export function resolveReleaseMetadata(coreVersion, env) {
+  const manual = env.EVENT_NAME === "workflow_dispatch";
+  const tagPush = env.EVENT_NAME === "push" && env.REF_TYPE === "tag";
+  if (!manual && !tagPush) {
+    throw new Error("Release workflow requires a manual dispatch or tag push");
+  }
+
+  const publish = manual ? env.INPUT_PUBLISH ?? "" : "";
+  const trial = manual ? env.INPUT_MACOS_TRIAL ?? "" : "";
+  for (const [name, value] of [["publish", publish], ["macos_trial", trial]]) {
+    if (!["", "false", "true"].includes(value)) {
+      throw new Error(`${name} must be a boolean`);
+    }
+  }
+  const macosTrial = trial === "true";
+  const shouldPublish = tagPush || publish === "true";
+  if (macosTrial && shouldPublish) {
+    throw new Error("macos_trial cannot be combined with publish");
+  }
+
+  const manualTag = env.INPUT_TAG?.trim() || `v${coreVersion}`;
+  const tag = tagPush ? env.REF_NAME : `v${manualTag.replace(/^v/, "")}`;
+  if (!/^v[0-9A-Za-z.+-]+$/.test(tag ?? "") || baseSemver(tag) !== coreVersion) {
+    throw new Error("Invalid release tag. Its base version must match the workspace version");
+  }
+  const version = tag.slice(1);
+  return {
+    version,
+    tag,
+    prerelease: version.includes("-"),
+    should_publish: shouldPublish,
+    macos_trial: macosTrial,
+  };
+}
+
 export function parseTarGz(filePath) {
   const gzBytes = fs.readFileSync(filePath);
   const tarBytes = zlib.gunzipSync(gzBytes);
@@ -1139,8 +1174,20 @@ export function validateReleaseWorkflow(repoRoot) {
     { pattern: /^permissions:\s*\n\s*contents:\s*read\b/m, message: "release.yml must set top-level permissions to contents: read" },
     { pattern: /tags:\s*\n\s*-\s*["']?v\*["']?/, message: "release.yml must trigger on v* tags" },
     { pattern: /workflow_dispatch:/, message: "release.yml must support workflow_dispatch" },
-    { pattern: /publish:\s*[\s\S]*?type:\s*boolean/, message: "release.yml workflow_dispatch must define boolean publish input" },
-    { pattern: /default:\s*false/, message: "release.yml publish input must default to false" },
+    ...["publish", "macos_trial"].map((input) => ({
+      pattern: new RegExp(`^ {6}${input}:\\n(?: {8}[^\\n]*\\n)* {8}default: false\\n {8}type: boolean$`, "m"),
+      message: `release.yml workflow_dispatch must define a boolean ${input} input that defaults to false`,
+    })),
+    { pattern: /^      macos_trial: \$\{\{ steps\.meta\.outputs\.macos_trial \}\}$/m, message: "release.yml prepare must expose the macos_trial output" },
+    { pattern: /^          INPUT_MACOS_TRIAL: \$\{\{ inputs\.macos_trial \}\}$/m, message: "release.yml prepare must read the macos_trial input" },
+    ...["package-linux", "package-android", "package-windows", "verify-bundle"].map((job) => ({
+      pattern: new RegExp(`^  ${job}:\\n    name: [^\\n]+\\n    needs: [^\\n]+\\n    if: needs\\.prepare\\.outputs\\.macos_trial == 'false'$`, "m"),
+      message: `release.yml ${job} must run only outside macos_trial mode`,
+    })),
+    { pattern: /^  verify-bundle:\n    name: [^\n]+\n    needs: \[prepare, package-macos, package-linux, package-android, package-windows\]$/m, message: "release.yml verify-bundle must depend on all packaging jobs" },
+    { pattern: /^  publish-release:\n    name: [^\n]+\n    needs: \[prepare, verify-bundle\]\n    if: needs\.prepare\.outputs\.macos_trial == 'false' && needs\.prepare\.outputs\.should_publish == 'true'$/m, message: "release.yml publish-release must require a verified full bundle and explicit publish mode" },
+    { pattern: /- uses: actions\/upload-artifact@v4\n        if: needs\.prepare\.outputs\.macos_trial == 'false'\n        with:\n          name: release-macos\n          path: dist\/typica-\*\.tar\.gz\n          if-no-files-found: error/, message: "release.yml full release macOS upload must include only the archives" },
+    { pattern: /- uses: actions\/upload-artifact@v4\n        if: needs\.prepare\.outputs\.macos_trial == 'true'\n        with:\n          name: typica-macos-trial-\$\{\{ github\.sha \}\}\n          path: \|\n            dist\/typica-\*\.tar\.gz\n            dist\/SHA256SUMS\.txt\n          if-no-files-found: error/, message: "release.yml must upload both macOS archives and SHA256SUMS.txt in a trial artifact named with the source SHA" },
     { pattern: /macos-15/, message: "release.yml must build macOS artifacts on macos-15" },
     { pattern: /ubuntu-latest/, message: "release.yml must build Linux/Android artifacts on ubuntu-latest" },
     { pattern: /windows-latest/, message: "release.yml must build Windows artifacts on windows-latest" },
@@ -1179,6 +1226,10 @@ export function validateReleaseWorkflow(repoRoot) {
   ];
 
   const forbiddenPatterns = [
+    {
+      pattern: /^  prepare:\n[\s\S]*?\$\{\{\s*secrets\b[\s\S]*?^  package-linux:/m,
+      message: "release.yml prepare and package-macos must not read secrets",
+    },
     {
       pattern: /(?:ls\b|find\b)[^\n]*sha256sum[^\n]*>\s*(?:dist\/)?SHA256SUMS\.txt/,
       message: "release.yml must not redirect sha256sum directly to SHA256SUMS.txt inside the listed directory",
