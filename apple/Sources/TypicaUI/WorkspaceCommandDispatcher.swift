@@ -400,7 +400,9 @@ public struct WorkspaceCommandDispatcher {
         return session
     }
 
-    func saveCollection(_ session: MacCollectionSession) throws -> (item: WorkspaceItemDetail, opened: Bool) {
+    func saveCollection(
+        _ session: MacCollectionSession
+    ) throws -> (item: WorkspaceItemDetail, opened: Bool, uploadStagingError: String?) {
         guard session.isCurrent(store: store, layout: layout), !session.isSaved else {
             throw WorkspaceError.invalidInput("This collection sheet is no longer active.")
         }
@@ -432,7 +434,8 @@ public struct WorkspaceCommandDispatcher {
             titleOverride: session.title,
             folderId: session.folderId,
             tagNames: tags,
-            actor: "owner"
+            actor: "owner",
+            keepLocalItemOnUploadStagingError: true
         )
         session.isSaved = true
         let canOpen = commitPendingDraftIfNeeded()
@@ -442,8 +445,8 @@ public struct WorkspaceCommandDispatcher {
             selectFolder(session.folderId)
         }
         let opened = canOpen && selectItem(result.item.item.id)
-        if opened { layout.collectionSession = nil }
-        return (result.item, opened)
+        if opened && result.uploadStagingError == nil { layout.collectionSession = nil }
+        return (result.item, opened, result.uploadStagingError)
     }
     #endif
 

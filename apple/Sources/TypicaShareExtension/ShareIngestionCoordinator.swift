@@ -77,7 +77,8 @@ public final class ShareIngestionCoordinator: @unchecked Sendable {
         tagNames: [String] = [],
         pinned: Bool = false,
         encrypt: Bool = false,
-        actor: String = "share_extension"
+        actor: String = "share_extension",
+        keepLocalItemOnUploadStagingError: Bool = false
     ) throws -> ShareIngestionResult {
         let start = DispatchTime.now()
         let itemId = UUID().uuidString.lowercased()
@@ -209,7 +210,6 @@ public final class ShareIngestionCoordinator: @unchecked Sendable {
         }
 
         let pendingBeforeSave = try bridge.outboxPendingCount()
-        let manifestURL = try stagedBlob.flatMap(persistStagedManifest)
         let created: WorkspaceItemDetail
         do {
             created = try bridge.createItem(
@@ -228,13 +228,19 @@ public final class ShareIngestionCoordinator: @unchecked Sendable {
                 actor: actor
             )
         } catch {
-            if let persisted = try? bridge.getItem(id: itemId) {
-                created = persisted
-            } else {
-                if let manifestURL {
-                    try? fileManager.removeItem(at: manifestURL)
-                }
+            guard keepLocalItemOnUploadStagingError, let persisted = try? bridge.getItem(id: itemId) else {
                 throw error
+            }
+            created = persisted
+        }
+
+        var uploadStagingError: String?
+        if let stagedBlob {
+            do {
+                try persistStagedManifest(stagedBlob)
+            } catch {
+                guard keepLocalItemOnUploadStagingError else { throw error }
+                uploadStagingError = error.localizedDescription
             }
         }
         let pendingCount = (try? bridge.outboxPendingCount()) ?? (pendingBeforeSave + 1)
@@ -244,7 +250,8 @@ public final class ShareIngestionCoordinator: @unchecked Sendable {
             item: created,
             stagedBlob: stagedBlob,
             elapsedMilliseconds: elapsedMs,
-            outboxPendingCount: pendingCount
+            outboxPendingCount: pendingCount,
+            uploadStagingError: uploadStagingError
         )
     }
 
@@ -331,14 +338,22 @@ public final class ShareIngestionCoordinator: @unchecked Sendable {
         )
     }
 
-    private func persistStagedManifest(_ descriptor: StagedShareBlobDescriptor) throws -> URL? {
-        let manifestURL = stagedBlobsDirectoryURL.appendingPathComponent("\(descriptor.sha256).json", isDirectory: false)
-        if fileManager.fileExists(atPath: manifestURL.path) {
-            return nil
+    private func persistStagedManifest(_ descriptor: StagedShareBlobDescriptor) throws {
+        let manifestURL = stagedBlobsDirectoryURL.appendingPathComponent("\(descriptor.sha256).json")
+        if (try? manifestURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+            return
         }
+        let temporaryURL = stagedBlobsDirectoryURL.appendingPathComponent("\(UUID().uuidString).tmp")
+        defer { try? fileManager.removeItem(at: temporaryURL) }
         let manifestData = try JSONEncoder().encode(descriptor)
-        try manifestData.write(to: manifestURL, options: .atomic)
-        return manifestURL
+        try manifestData.write(to: temporaryURL, options: .withoutOverwriting)
+        do {
+            try fileManager.linkItem(at: temporaryURL, to: manifestURL)
+        } catch {
+            guard (try? manifestURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+                throw error
+            }
+        }
     }
 
     private func resolvedTitle(payload: ShareIngestionPayload, override: String?) -> String {

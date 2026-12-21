@@ -1,4 +1,5 @@
 #if os(macOS)
+import CryptoKit
 import Foundation
 import XCTest
 @testable import TypicaCore
@@ -138,6 +139,52 @@ final class MacCollectionTests: XCTestCase {
             XCTAssertThrowsError(try dispatcher.saveCollection(session))
             XCTAssertEqual(try store.bridge.outboxPendingCount(), pending)
             XCTAssertTrue(store.items.isEmpty)
+        }
+    }
+
+    func testRejectedAttachmentLeavesExistingUploadManifestIntact() async throws {
+        try await withWorkspace { base, store, _, _ in
+            let ingestion = try ShareIngestionCoordinator(bridge: store.bridge, containerBaseURL: base)
+            let payload = ShareIngestionPayload.file(
+                data: Data([1, 2, 3]),
+                filename: "trial.bin",
+                mimeType: "application/octet-stream",
+                notes: nil
+            )
+            let pending = try store.bridge.outboxPendingCount()
+            XCTAssertThrowsError(try ingestion.ingest(payload, encrypt: true))
+            XCTAssertEqual(try store.bridge.outboxPendingCount(), pending)
+            XCTAssertTrue(try ingestion.pendingStagedBlobs().isEmpty)
+
+            let accepted = try ingestion.ingest(payload)
+            let manifest = try XCTUnwrap(accepted.stagedBlob)
+            XCTAssertThrowsError(try ingestion.ingest(payload, encrypt: true))
+            XCTAssertEqual(try ingestion.pendingStagedBlobs(), [manifest])
+        }
+    }
+
+    func testManifestPublicationFailureKeepsOneLocalItemAndReportsTheError() async throws {
+        try await withWorkspace { base, store, layout, dispatcher in
+            let bytes = Data([4, 5, 6])
+            let sha = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            let staging = base.appendingPathComponent("staged-blobs")
+            try FileManager.default.createDirectory(
+                at: staging.appendingPathComponent("\(sha).json"),
+                withIntermediateDirectories: true
+            )
+            let session = try XCTUnwrap(dispatcher.beginCollection())
+            session.source = .file
+            await session.loadFile(base, store: store, layout: layout) { _ in
+                .file(data: bytes, filename: "trial.bin", mimeType: "application/octet-stream", notes: nil)
+            }
+
+            let captured = try dispatcher.saveCollection(session)
+            XCTAssertTrue(session.isSaved)
+            XCTAssertNotNil(captured.uploadStagingError)
+            XCTAssertEqual(try store.bridge.getCachedBlob(sha256: sha), bytes)
+            XCTAssertEqual(try store.bridge.getItem(id: captured.item.item.id), captured.item)
+            XCTAssertThrowsError(try dispatcher.saveCollection(session))
+            XCTAssertEqual(store.items.count, 1)
         }
     }
 

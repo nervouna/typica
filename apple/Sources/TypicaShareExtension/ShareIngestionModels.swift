@@ -101,17 +101,20 @@ public struct ShareIngestionResult: Sendable {
     public let stagedBlob: StagedShareBlobDescriptor?
     public let elapsedMilliseconds: Double
     public let outboxPendingCount: UInt64
+    public let uploadStagingError: String?
 
     public init(
         item: WorkspaceItemDetail,
         stagedBlob: StagedShareBlobDescriptor?,
         elapsedMilliseconds: Double,
-        outboxPendingCount: UInt64
+        outboxPendingCount: UInt64,
+        uploadStagingError: String? = nil
     ) {
         self.item = item
         self.stagedBlob = stagedBlob
         self.elapsedMilliseconds = elapsedMilliseconds
         self.outboxPendingCount = outboxPendingCount
+        self.uploadStagingError = uploadStagingError
     }
 }
 

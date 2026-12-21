@@ -1,6 +1,7 @@
 #if os(macOS)
 import SwiftUI
 import TypicaCore
+import TypicaShareExtension
 import UniformTypeIdentifiers
 
 struct MacCollectionSheet: View {
@@ -116,10 +117,15 @@ struct MacCollectionSheet: View {
     private func save() {
         do {
             let result = try WorkspaceCommandDispatcher(store: store, layout: layout).saveCollection(session)
+            var confirmation = "Saved “\(result.item.item.title)”."
             if !result.opened {
-                let confirmation = "Saved “\(result.item.item.title)”. The current note is still open."
-                message = store.lastError.map { "\(confirmation) \($0)" } ?? confirmation
+                confirmation += " The current note is still open."
+                if let error = store.lastError { confirmation += " \(error)" }
             }
+            if let error = result.uploadStagingError {
+                confirmation += " Couldn’t queue the file for upload. \(error)"
+            }
+            message = confirmation
         } catch {
             message = error.localizedDescription
         }
