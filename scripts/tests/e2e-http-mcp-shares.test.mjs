@@ -2351,3 +2351,362 @@ test("Live Revisions (/v1/items/:id/revisions, restore) and Graph/Backlinks (/v1
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("Live typica-cli folder, tag, delete, revisions, restore, graph, and ai subcommands against wrangler dev", async () => {
+  const binPath = buildTypicaCliBinary();
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "typica-e2e-cli-cmds-"));
+  const persistDir = path.join(tmpRoot, "wrangler-persist");
+  const profileDir = path.join(tmpRoot, "profile-cli");
+  fs.mkdirSync(persistDir, { recursive: true });
+  fs.mkdirSync(profileDir, { recursive: true });
+
+  let server = null;
+
+  try {
+    server = await startWranglerServer(persistDir);
+    const baseUrl = server.baseUrl;
+    const { ownerToken } = await setupOwnerAndCli(baseUrl, binPath, profileDir, "CLI Subcommands E2E");
+
+    const folderParent = await runCli(binPath, profileDir, [
+      "folder",
+      "new",
+      "CLI Parent",
+      "--icon",
+      "book",
+      "--sort-order",
+      "1",
+      "--ai-policy",
+      "enabled",
+    ]);
+    assert.equal(folderParent.ok, true, `folder new failed: ${folderParent.stderr}`);
+    const parentFolderId = folderParent.data.id;
+    assert.equal(folderParent.data.icon, "book");
+    assert.equal(folderParent.data.ai_index_policy, "enabled");
+
+    const folderChild = await runCli(binPath, profileDir, [
+      "folder",
+      "new",
+      "CLI Child",
+      "--parent",
+      parentFolderId,
+    ]);
+    assert.equal(folderChild.ok, true, `folder new child failed: ${folderChild.stderr}`);
+    const childFolderId = folderChild.data.id;
+    assert.equal(folderChild.data.parent_id, parentFolderId);
+
+    const folderTemp = await runCli(binPath, profileDir, ["folder", "new", "CLI Temp"]);
+    assert.equal(folderTemp.ok, true);
+    const tempFolderId = folderTemp.data.id;
+
+    const folderLsParent = await runCli(binPath, profileDir, [
+      "folder",
+      "ls",
+      "--parent",
+      parentFolderId,
+    ]);
+    assert.equal(folderLsParent.ok, true);
+    assert.deepEqual(
+      folderLsParent.data.folders.map((f) => f.id),
+      [childFolderId]
+    );
+
+    const folderUpdated = await runCli(binPath, profileDir, [
+      "folder",
+      "update",
+      parentFolderId,
+      "--name",
+      "CLI Parent Renamed",
+      "--clear-icon",
+      "--sort-order",
+      "7",
+      "--ai-policy",
+      "inherit",
+    ]);
+    assert.equal(folderUpdated.ok, true, `folder update failed: ${folderUpdated.stderr}`);
+    assert.equal(folderUpdated.data.name, "CLI Parent Renamed");
+    assert.equal(folderUpdated.data.icon, null);
+    assert.equal(folderUpdated.data.sort_order, 7);
+    assert.equal(folderUpdated.data.ai_index_policy, "inherit");
+
+    const folderClearParent = await runCli(binPath, profileDir, [
+      "folder",
+      "update",
+      childFolderId,
+      "--clear-parent",
+    ]);
+    assert.equal(folderClearParent.ok, true);
+    assert.equal(folderClearParent.data.parent_id, null);
+
+    const vaultFolder = await runCli(binPath, profileDir, [
+      "folder",
+      "new",
+      "CLI Vault",
+      "--vault",
+    ]);
+    assert.equal(vaultFolder.ok, true);
+    assert.equal(vaultFolder.data.is_vault, true);
+    const vaultFolderId = vaultFolder.data.id;
+
+    const tagAlpha = await runCli(binPath, profileDir, [
+      "tag",
+      "new",
+      "cli-alpha",
+      "--color",
+      "#225588",
+    ]);
+    assert.equal(tagAlpha.ok, true, `tag new failed: ${tagAlpha.stderr}`);
+    assert.equal(tagAlpha.data.color, "#225588");
+
+    const tagTemp = await runCli(binPath, profileDir, ["tag", "new", "cli-temp-remove"]);
+    assert.equal(tagTemp.ok, true);
+    const tempTagId = tagTemp.data.id;
+
+    const tagLs = await runCli(binPath, profileDir, ["tag", "ls", "--query", "cli-"]);
+    assert.equal(tagLs.ok, true);
+    assert.equal(tagLs.data.tags.length, 2);
+
+    assert.equal((await runCli(binPath, profileDir, ["sync"])).ok, true);
+
+    const remoteFolders = await httpJson(baseUrl, "/v1/folders", { token: ownerToken });
+    assert.equal(remoteFolders.status, 200);
+    assert.ok(
+      remoteFolders.data.folders.some(
+        (f) => f.id === parentFolderId && f.name === "CLI Parent Renamed" && f.sort_order === 7
+      )
+    );
+    assert.ok(remoteFolders.data.folders.some((f) => f.id === childFolderId && f.parent_id === null));
+
+    const remoteTags = await httpJson(baseUrl, "/v1/tags?q=cli-", { token: ownerToken });
+    assert.equal(remoteTags.status, 200);
+    assert.ok(remoteTags.data.tags.some((t) => t.name === "cli-alpha" && t.color === "#225588"));
+
+    const folderRm = await runCli(binPath, profileDir, ["folder", "rm", tempFolderId]);
+    assert.equal(folderRm.ok, true);
+    assert.equal(folderRm.data.ok, true);
+    assert.equal(folderRm.data.permanent, false);
+
+    const tagRm = await runCli(binPath, profileDir, ["tag", "rm", tempTagId]);
+    assert.equal(tagRm.ok, true);
+    assert.equal(tagRm.data.ok, true);
+    assert.equal(tagRm.data.permanent, false);
+
+    assert.equal((await runCli(binPath, profileDir, ["sync"])).ok, true);
+
+    const remoteFoldersAfterRm = await httpJson(baseUrl, "/v1/folders", { token: ownerToken });
+    assert.equal(remoteFoldersAfterRm.data.folders.some((f) => f.id === tempFolderId), false);
+    const remoteTagsAfterRm = await httpJson(baseUrl, "/v1/tags", { token: ownerToken });
+    assert.equal(remoteTagsAfterRm.data.tags.some((t) => t.id === tempTagId), false);
+
+    const targetNote = await runCli(binPath, profileDir, [
+      "new",
+      "CLI Graph Target",
+      "--folder",
+      parentFolderId,
+      "--content",
+      "Target content for graph and AI",
+      "--tag",
+      "cli-alpha",
+    ]);
+    assert.equal(targetNote.ok, true);
+    const targetId = targetNote.data.id;
+
+    const sourceNote = await runCli(binPath, profileDir, [
+      "new",
+      "CLI Revision Note",
+      "--folder",
+      parentFolderId,
+      "--content",
+      "Revision 1 body",
+      "--tag",
+      "cli-alpha",
+    ]);
+    assert.equal(sourceNote.ok, true);
+    const sourceId = sourceNote.data.id;
+
+    const softDeleteTarget = await runCli(binPath, profileDir, [
+      "new",
+      "CLI Soft Delete Me",
+      "--folder",
+      parentFolderId,
+      "--content",
+      "Temporary note",
+    ]);
+    assert.equal(softDeleteTarget.ok, true);
+    const softDelId = softDeleteTarget.data.id;
+
+    const permDeleteTarget = await runCli(binPath, profileDir, [
+      "new",
+      "CLI Permanent Delete Me",
+      "--folder",
+      parentFolderId,
+      "--content",
+      "Permanent delete note",
+    ]);
+    assert.equal(permDeleteTarget.ok, true);
+    const permDelId = permDeleteTarget.data.id;
+
+    assert.equal((await runCli(binPath, profileDir, ["sync"])).ok, true);
+
+    const rev2Content = `Revision 2 linking [[${targetId}|Target]]`;
+    const editNote = await runCli(binPath, profileDir, [
+      "edit",
+      sourceId,
+      "--title",
+      "CLI Revision Note v2",
+      "--content",
+      rev2Content,
+    ]);
+    assert.equal(editNote.ok, true);
+    assert.equal(editNote.data.revision, 2);
+    assert.equal((await runCli(binPath, profileDir, ["sync"])).ok, true);
+
+    const revsCli = await runCli(binPath, profileDir, ["revisions", sourceId]);
+    assert.equal(revsCli.ok, true, `revisions failed: ${revsCli.stderr}`);
+    assert.equal(revsCli.data.item_id, sourceId);
+    assert.equal(revsCli.data.count, 2);
+    assert.deepEqual(
+      revsCli.data.revisions.map((r) => r.revision),
+      [2, 1]
+    );
+
+    const restoreRev1 = await runCli(binPath, profileDir, ["restore", sourceId, "1"]);
+    assert.equal(restoreRev1.ok, true, `restore 1 failed: ${restoreRev1.stderr}`);
+    assert.equal(restoreRev1.data.revision, 3);
+    assert.equal(restoreRev1.data.title, "CLI Revision Note");
+    assert.equal(restoreRev1.data.content_inline, "Revision 1 body");
+    assert.equal((await runCli(binPath, profileDir, ["sync"])).ok, true);
+
+    const remoteAfterRestore1 = await httpJson(baseUrl, `/v1/items/${sourceId}`, {
+      token: ownerToken,
+    });
+    assert.equal(remoteAfterRestore1.status, 200);
+    assert.equal(remoteAfterRestore1.data.revision, 3);
+    assert.equal(remoteAfterRestore1.data.content_inline, "Revision 1 body");
+
+    const restoreRev2 = await runCli(binPath, profileDir, ["restore", sourceId, "2"]);
+    assert.equal(restoreRev2.ok, true, `restore 2 failed: ${restoreRev2.stderr}`);
+    assert.equal(restoreRev2.data.revision, 4);
+    assert.equal(restoreRev2.data.content_inline, rev2Content);
+    assert.equal((await runCli(binPath, profileDir, ["sync"])).ok, true);
+
+    const localGraph = await runCli(binPath, profileDir, ["graph", "--folder", parentFolderId]);
+    assert.equal(localGraph.ok, true, `local graph failed: ${localGraph.stderr}`);
+    assert.ok(localGraph.data.nodes.some((n) => n.id === sourceId));
+    assert.ok(localGraph.data.nodes.some((n) => n.id === targetId));
+    assert.ok(
+      localGraph.data.edges.some((e) => e.source === sourceId && e.target === targetId)
+    );
+
+    const remoteGraph = await runCli(binPath, profileDir, [
+      "graph",
+      "--remote",
+      "--folder",
+      parentFolderId,
+    ]);
+    assert.equal(remoteGraph.ok, true, `remote graph failed: ${remoteGraph.stderr}`);
+    assert.ok(remoteGraph.data.nodes.some((n) => n.id === sourceId));
+    assert.ok(remoteGraph.data.nodes.some((n) => n.id === targetId));
+    assert.ok(
+      remoteGraph.data.edges.some((e) => e.source === sourceId && e.target === targetId)
+    );
+
+    const aiStatusInit = await runCli(binPath, profileDir, ["ai", "status", targetId]);
+    assert.equal(aiStatusInit.ok, true, `ai status failed: ${aiStatusInit.stderr}`);
+    assert.equal(aiStatusInit.data.item_id, targetId);
+    assert.equal(aiStatusInit.data.ai_enabled, true);
+
+    const aiReindexEnabled = await runCli(binPath, profileDir, ["ai", "reindex", targetId]);
+    assert.equal(aiReindexEnabled.ok, true, `ai reindex failed: ${aiReindexEnabled.stderr}`);
+    assert.equal(aiReindexEnabled.data.item_id, targetId);
+
+    const aiPolicyDisable = await runCli(binPath, profileDir, ["ai", "policy", "--disable"]);
+    assert.equal(aiPolicyDisable.ok, true, `ai policy --disable failed: ${aiPolicyDisable.stderr}`);
+    assert.equal(aiPolicyDisable.data.enabled, false);
+
+    const aiPolicyGet = await runCli(binPath, profileDir, ["ai", "policy"]);
+    assert.equal(aiPolicyGet.ok, true);
+    assert.equal(aiPolicyGet.data.enabled, false);
+
+    const aiStatusDisabled = await runCli(binPath, profileDir, ["ai", "status", targetId]);
+    assert.equal(aiStatusDisabled.ok, true);
+    assert.equal(aiStatusDisabled.data.ai_enabled, false);
+    assert.equal(aiStatusDisabled.data.policy_reason, "global_disabled");
+
+    const aiReindexDisabled = await runCli(binPath, profileDir, ["ai", "reindex", targetId]);
+    assert.equal(aiReindexDisabled.ok, true);
+    assert.equal(aiReindexDisabled.data.queued, false);
+    assert.equal(aiReindexDisabled.data.ai_index_status, "disabled");
+
+    const aiPolicyReenable = await runCli(binPath, profileDir, ["ai", "policy", "--enable"]);
+    assert.equal(aiPolicyReenable.ok, true);
+    assert.equal(aiPolicyReenable.data.enabled, true);
+
+    assert.equal(
+      (
+        await runCli(binPath, profileDir, [
+          "auth",
+          "vault-setup",
+          "--passphrase",
+          VAULT_PASSPHRASE,
+          "--interactive-kdf",
+          "--sync-remote",
+        ])
+      ).ok,
+      true
+    );
+    const vaultItem = await runCli(binPath, profileDir, [
+      "new",
+      "CLI Vault Secret",
+      "--folder",
+      vaultFolderId,
+      "--content",
+      "Never AI Indexed",
+      "--vault-passphrase",
+      VAULT_PASSPHRASE,
+    ]);
+    assert.equal(vaultItem.ok, true);
+    const vaultAiDenied = await runCli(binPath, profileDir, ["ai", "status", vaultItem.data.id]);
+    assert.equal(vaultAiDenied.ok, false);
+
+    const softDeleteRes = await runCli(binPath, profileDir, ["delete", softDelId]);
+    assert.equal(softDeleteRes.ok, true, `delete failed: ${softDeleteRes.stderr}`);
+    assert.equal(softDeleteRes.data.deleted, true);
+    assert.equal(softDeleteRes.data.id, softDelId);
+    assert.equal(softDeleteRes.data.permanent, false);
+
+    const permDeleteRes = await runCli(binPath, profileDir, [
+      "delete",
+      permDelId,
+      "--permanent",
+    ]);
+    assert.equal(permDeleteRes.ok, true, `delete --permanent failed: ${permDeleteRes.stderr}`);
+    assert.equal(permDeleteRes.data.deleted, true);
+    assert.equal(permDeleteRes.data.id, permDelId);
+    assert.equal(permDeleteRes.data.permanent, true);
+
+    assert.equal((await runCli(binPath, profileDir, ["sync"])).ok, true);
+
+    const activeItemsRemote = await httpJson(baseUrl, `/v1/items?folder_id=${parentFolderId}`, {
+      token: ownerToken,
+    });
+    assert.equal(activeItemsRemote.status, 200);
+    assert.equal(activeItemsRemote.data.items.some((i) => i.id === softDelId), false);
+    assert.equal(activeItemsRemote.data.items.some((i) => i.id === permDelId), false);
+
+    const softDeletedRemote = await httpJson(baseUrl, `/v1/items/${softDelId}`, {
+      token: ownerToken,
+    });
+    assert.equal(softDeletedRemote.status, 200);
+    assert.ok(softDeletedRemote.data.deleted_at !== null);
+
+    const permDeletedRemote = await httpJson(baseUrl, `/v1/items/${permDelId}`, {
+      token: ownerToken,
+    });
+    assert.equal(permDeletedRemote.status, 404);
+  } finally {
+    if (server) {
+      await server.stop();
+    }
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

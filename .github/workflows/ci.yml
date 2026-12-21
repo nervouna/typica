@@ -62,8 +62,12 @@ jobs:
         run: cd core && cargo build -p typica-cli
       - name: Run live backend-to-CLI E2E suite
         run: node --test scripts/tests/e2e-sync-mcp.test.mjs
-      - name: Run live HTTP MCP, shares, PATs, and revisions/graph E2E suite
+      - name: Run live HTTP MCP, shares, PATs, CLI subcommands, and revisions/graph E2E suite
         run: node --test scripts/tests/e2e-http-mcp-shares.test.mjs
+      - name: Run live OAuth 2.1 + MCP E2E suite
+        run: node --test scripts/tests/e2e-oauth-mcp.test.mjs
+      - name: Run live OpenAPI 3.1 contract conformance E2E suite
+        run: node --test scripts/tests/e2e-openapi-contract.test.mjs
 
   apple-native:
     name: Apple Native (macOS & iOS Simulator)
