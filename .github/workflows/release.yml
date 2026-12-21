@@ -11,6 +11,11 @@ on:
         required: true
         default: false
         type: boolean
+      macos_trial:
+        description: Build only the macOS app and CLI for download from this run
+        required: false
+        default: false
+        type: boolean
       release_tag:
         description: Tag name for release metadata when triggered manually
         required: false
@@ -33,6 +38,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
       should_publish: ${{ steps.meta.outputs.should_publish }}
+      macos_trial: ${{ steps.meta.outputs.macos_trial }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,41 +53,16 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_MACOS_TRIAL: ${{ inputs.macos_trial }}
           INPUT_TAG: ${{ inputs.release_tag }}
         run: |
           node --input-type=module -e '
             import fs from "node:fs";
-            import { readRepoVersions } from "./scripts/verify-release-artifacts.mjs";
+            import { readRepoVersions, resolveReleaseMetadata } from "./scripts/verify-release-artifacts.mjs";
 
-            const versions = readRepoVersions(process.cwd());
-            const eventName = process.env.EVENT_NAME;
-            const refType = process.env.REF_TYPE;
-            const refName = process.env.REF_NAME || "";
-            const inputTag = (process.env.INPUT_TAG || "").trim();
-            const inputPublish = process.env.INPUT_PUBLISH === "true";
-
-            let rawTag;
-            if (eventName === "push" && refType === "tag") {
-              rawTag = refName;
-            } else if (inputTag) {
-              rawTag = inputTag.startsWith("v") ? inputTag : `v${inputTag}`;
-            } else {
-              rawTag = `v${versions.core}`;
-            }
-
-            const version = rawTag.replace(/^v/, "");
-            const prerelease = version.includes("-") ? "true" : "false";
-            const shouldPublish =
-              (eventName === "push" && refType === "tag" && rawTag.startsWith("v")) ||
-              (eventName === "workflow_dispatch" && inputPublish)
-                ? "true"
-                : "false";
-
-            const out = process.env.GITHUB_OUTPUT;
-            fs.appendFileSync(out, `version=${version}\n`);
-            fs.appendFileSync(out, `tag=${rawTag}\n`);
-            fs.appendFileSync(out, `prerelease=${prerelease}\n`);
-            fs.appendFileSync(out, `should_publish=${shouldPublish}\n`);
+            const outputs = resolveReleaseMetadata(readRepoVersions(process.cwd()).core, process.env);
+            const lines = Object.entries(outputs).map(([name, value]) => `${name}=${value}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, lines.join(""));
           '
 
   package-macos:
@@ -161,14 +142,24 @@ jobs:
           (cd dist && shasum -a 256 typica-*.tar.gz > ../SHA256SUMS.txt && mv ../SHA256SUMS.txt SHA256SUMS.txt)
           node scripts/verify-release-artifacts.mjs --dir dist --version "$VERSION" --targets "cli-macos,apple-macos"
       - uses: actions/upload-artifact@v4
+        if: needs.prepare.outputs.macos_trial == 'false'
         with:
           name: release-macos
           path: dist/typica-*.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: needs.prepare.outputs.macos_trial == 'true'
+        with:
+          name: typica-macos-trial-${{ github.sha }}
+          path: |
+            dist/typica-*.tar.gz
+            dist/SHA256SUMS.txt
           if-no-files-found: error
 
   package-linux:
     name: Package Linux (CLI + GTK4 App)
     needs: prepare
+    if: needs.prepare.outputs.macos_trial == 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -232,6 +223,7 @@ jobs:
   package-android:
     name: Package Android (APK)
     needs: prepare
+    if: needs.prepare.outputs.macos_trial == 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -364,6 +356,7 @@ jobs:
   package-windows:
     name: Package Windows (CLI + WinUI 3 x64)
     needs: prepare
+    if: needs.prepare.outputs.macos_trial == 'false'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -448,6 +441,7 @@ jobs:
   verify-bundle:
     name: Verify Release Bundle
     needs: [prepare, package-macos, package-linux, package-android, package-windows]
+    if: needs.prepare.outputs.macos_trial == 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -477,7 +471,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [prepare, verify-bundle]
-    if: needs.prepare.outputs.should_publish == 'true'
+    if: needs.prepare.outputs.macos_trial == 'false' && needs.prepare.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
