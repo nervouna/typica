@@ -33,7 +33,7 @@ public final class ShareIngestionCoordinator: @unchecked Sendable {
     public let bridge: TypicaWorkspaceBridge
     private let fileManager: FileManager
 
-    public init(
+    public convenience init(
         containerBaseURL: URL? = nil,
         blobMaxBytes: UInt64 = 128 * 1024 * 1024,
         fileManager: FileManager = .default
@@ -44,17 +44,25 @@ public final class ShareIngestionCoordinator: @unchecked Sendable {
         )
         try fileManager.createDirectory(at: resolvedBase, withIntermediateDirectories: true)
         let locations = TypicaWorkspaceBridge.defaultStorageLocations(appGroupOrSupportBase: resolvedBase)
-        let stagedDir = resolvedBase.appendingPathComponent("staged-blobs", isDirectory: true)
-        try fileManager.createDirectory(at: stagedDir, withIntermediateDirectories: true)
-
-        self.containerBaseURL = resolvedBase
-        self.stagedBlobsDirectoryURL = stagedDir
-        self.fileManager = fileManager
-        self.bridge = try TypicaWorkspaceBridge(
+        let bridge = try TypicaWorkspaceBridge(
             databaseURL: locations.databaseURL,
             blobsDirectoryURL: locations.blobsDirectoryURL,
             blobMaxBytes: blobMaxBytes
         )
+        try self.init(bridge: bridge, containerBaseURL: resolvedBase, fileManager: fileManager)
+    }
+
+    public init(
+        bridge: TypicaWorkspaceBridge,
+        containerBaseURL: URL,
+        fileManager: FileManager = .default
+    ) throws {
+        let stagedDir = containerBaseURL.appendingPathComponent("staged-blobs", isDirectory: true)
+        try fileManager.createDirectory(at: stagedDir, withIntermediateDirectories: true)
+        self.containerBaseURL = containerBaseURL
+        self.stagedBlobsDirectoryURL = stagedDir
+        self.fileManager = fileManager
+        self.bridge = bridge
     }
 
     public func listFolders() throws -> [WorkspaceFolder] {
@@ -68,7 +76,8 @@ public final class ShareIngestionCoordinator: @unchecked Sendable {
         folderId: String? = nil,
         tagNames: [String] = [],
         pinned: Bool = false,
-        encrypt: Bool = false
+        encrypt: Bool = false,
+        actor: String = "share_extension"
     ) throws -> ShareIngestionResult {
         let start = DispatchTime.now()
         let itemId = UUID().uuidString.lowercased()
@@ -199,25 +208,36 @@ public final class ShareIngestionCoordinator: @unchecked Sendable {
             }
         }
 
-        let created = try bridge.createItem(
-            WorkspaceItemCreate(
-                id: itemId,
-                kind: kind,
-                title: effectiveTitle,
-                contentInline: contentInline,
-                folderId: folderId,
-                tagNames: tagNames,
-                pinned: pinned,
-                encrypt: encrypt
-            ),
-            blobSha256: stagedBlob?.sha256,
-            mimeType: stagedBlob?.mimeType,
-            actor: "share_extension"
-        )
-        if let stagedBlob {
-            try persistStagedManifest(stagedBlob)
+        let pendingBeforeSave = try bridge.outboxPendingCount()
+        let manifestURL = try stagedBlob.flatMap(persistStagedManifest)
+        let created: WorkspaceItemDetail
+        do {
+            created = try bridge.createItem(
+                WorkspaceItemCreate(
+                    id: itemId,
+                    kind: kind,
+                    title: effectiveTitle,
+                    contentInline: contentInline,
+                    folderId: folderId,
+                    tagNames: tagNames,
+                    pinned: pinned,
+                    encrypt: encrypt
+                ),
+                blobSha256: stagedBlob?.sha256,
+                mimeType: stagedBlob?.mimeType,
+                actor: actor
+            )
+        } catch {
+            if let persisted = try? bridge.getItem(id: itemId) {
+                created = persisted
+            } else {
+                if let manifestURL {
+                    try? fileManager.removeItem(at: manifestURL)
+                }
+                throw error
+            }
         }
-        let pendingCount = try bridge.outboxPendingCount()
+        let pendingCount = (try? bridge.outboxPendingCount()) ?? (pendingBeforeSave + 1)
         let nanos = DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds
         let elapsedMs = Double(nanos) / 1_000_000.0
         return ShareIngestionResult(
@@ -311,10 +331,14 @@ public final class ShareIngestionCoordinator: @unchecked Sendable {
         )
     }
 
-    private func persistStagedManifest(_ descriptor: StagedShareBlobDescriptor) throws {
+    private func persistStagedManifest(_ descriptor: StagedShareBlobDescriptor) throws -> URL? {
         let manifestURL = stagedBlobsDirectoryURL.appendingPathComponent("\(descriptor.sha256).json", isDirectory: false)
+        if fileManager.fileExists(atPath: manifestURL.path) {
+            return nil
+        }
         let manifestData = try JSONEncoder().encode(descriptor)
         try manifestData.write(to: manifestURL, options: .atomic)
+        return manifestURL
     }
 
     private func resolvedTitle(payload: ShareIngestionPayload, override: String?) -> String {

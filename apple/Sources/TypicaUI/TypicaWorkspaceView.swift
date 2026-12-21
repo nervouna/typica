@@ -208,7 +208,14 @@ public struct TypicaWorkspaceView: View {
             .background(workspaceKeyboardShortcuts)
         let withPrimarySheets = applyPrimaryWorkspaceSheets(to: base)
         let withAllSheets = applySecondaryWorkspaceSheets(to: withPrimarySheets)
-        return applyWorkspaceAlerts(to: withAllSheets)
+        let withAlerts = applyWorkspaceAlerts(to: withAllSheets)
+        #if os(macOS)
+        return withAlerts.sheet(item: $layout.collectionSession) { session in
+            MacCollectionSheet(session: session, store: store, layout: layout)
+        }
+        #else
+        return withAlerts
+        #endif
     }
 
     private var workspaceGeometryShell: some View {

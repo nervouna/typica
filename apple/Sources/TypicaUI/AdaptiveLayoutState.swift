@@ -128,6 +128,9 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
     public var isCommandPalettePresented: Bool = false
     public var isSettingsPresented: Bool = false
     public var isAuthPresented: Bool = false
+    #if os(macOS)
+    public internal(set) var collectionSession: MacCollectionSession?
+    #endif
     public var isShareSheetPresented: Bool = false
     public var isExportSheetPresented: Bool = false
     public var isGraphPresented: Bool = false
@@ -193,7 +196,10 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
     }
 
     public var hasPresentedModal: Bool {
-        isCommandPalettePresented
+        #if os(macOS)
+        if collectionSession != nil { return true }
+        #endif
+        return isCommandPalettePresented
             || isSettingsPresented
             || isAuthPresented
             || isShareSheetPresented
@@ -222,6 +228,9 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
                 selectItem(nil)
             }
             resetNavigationAndFocusState()
+            #if os(macOS)
+            collectionSession = nil
+            #endif
             selectedFolderId = nil
             isCommandPalettePresented = false
             isInspectorPresented = false
@@ -577,6 +586,9 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
             selectItem(nil)
         }
         resetNavigationAndFocusState()
+        #if os(macOS)
+        collectionSession = nil
+        #endif
         selectedFolderId = nil
         isCommandPalettePresented = false
         isInspectorPresented = false

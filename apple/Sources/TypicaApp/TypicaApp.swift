@@ -70,6 +70,14 @@ struct TypicaApp: App {
                 }
                 .keyboardShortcut("n", modifiers: .command)
                 .disabled(store == nil || store?.isAppLocked == true)
+                #if os(macOS)
+                Button("Collect…") {
+                    if let store {
+                        WorkspaceCommandDispatcher(store: store, layout: layout).beginCollection()
+                    }
+                }
+                .disabled(store == nil || store?.isAppLocked == true || layout.hasPresentedModal)
+                #endif
             }
             CommandGroup(replacing: .appSettings) {
                 Button("Theme & Typography Studio...") {

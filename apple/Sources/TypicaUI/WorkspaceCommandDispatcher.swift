@@ -1,6 +1,9 @@
 import Foundation
 import TypicaAuth
 import TypicaCore
+#if os(macOS)
+import TypicaShareExtension
+#endif
 
 @MainActor
 public struct WorkspaceCommandDispatcher {
@@ -381,6 +384,68 @@ public struct WorkspaceCommandDispatcher {
         store.selectFolder(folderId)
         layout.selectFolder(folderId)
     }
+
+    #if os(macOS)
+    @discardableResult
+    public func beginCollection() -> MacCollectionSession? {
+        guard !store.isAppLocked, !layout.hasPresentedModal else { return nil }
+        let destination: MacCollectionSession.Destination
+        if let folderId = store.selectedFolderId {
+            destination = store.isFolderVaultIsolated(folderId) ? .unspecified : .folder(folderId)
+        } else {
+            destination = .root
+        }
+        let session = MacCollectionSession(destination: destination)
+        layout.collectionSession = session
+        return session
+    }
+
+    func saveCollection(_ session: MacCollectionSession) throws -> (item: WorkspaceItemDetail, opened: Bool) {
+        guard session.isCurrent(store: store, layout: layout), !session.isSaved else {
+            throw WorkspaceError.invalidInput("This collection sheet is no longer active.")
+        }
+        guard session.destination != .unspecified else {
+            throw WorkspaceError.invalidInput("Choose a destination outside the Privacy Vault.")
+        }
+        let payload = try session.payloadForSave()
+        if let destination = session.folderId {
+            let folders = Dictionary(uniqueKeysWithValues: try store.bridge.listFolders().map { ($0.id, $0) })
+            var ancestorId: String? = destination
+            var visited: Set<String> = []
+            while let id = ancestorId {
+                guard visited.insert(id).inserted, let folder = folders[id], !folder.isVault else {
+                    throw WorkspaceError.invalidInput("Choose an available folder outside the Privacy Vault.")
+                }
+                ancestorId = folder.parentId
+            }
+        }
+
+        let tags = session.tags.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let ingestion = try ShareIngestionCoordinator(
+            bridge: store.bridge,
+            containerBaseURL: store.bridge.blobsDirectoryURL.deletingLastPathComponent()
+        )
+        let result = try ingestion.ingest(
+            payload,
+            titleOverride: session.title,
+            folderId: session.folderId,
+            tagNames: tags,
+            actor: "owner"
+        )
+        session.isSaved = true
+        let canOpen = commitPendingDraftIfNeeded()
+        store.refreshAfterLocalIngestion()
+        if canOpen {
+            store.performSearch("")
+            selectFolder(session.folderId)
+        }
+        let opened = canOpen && selectItem(result.item.item.id)
+        if opened { layout.collectionSession = nil }
+        return (result.item, opened)
+    }
+    #endif
 
     @discardableResult
     public func submitQuickCapture(text: String, kind: ItemKind = .markdown) -> Bool {

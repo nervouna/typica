@@ -1,0 +1,128 @@
+#if os(macOS)
+import SwiftUI
+import TypicaCore
+import UniformTypeIdentifiers
+
+struct MacCollectionSheet: View {
+    @Bindable var session: MacCollectionSession
+    let store: TypicaWorkspaceStore
+    let layout: WorkspaceLayoutState
+
+    @State private var isPickingFile = false
+    @State private var fileURL: URL?
+    @State private var message: String?
+    @FocusState private var isLinkFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Collect into Typica")
+                .font(.title2)
+            if session.isSaved {
+                Text(message ?? "Saved to the workspace.")
+            } else {
+                fields
+                if let error = message ?? (session.source == .file ? session.fileError : nil) {
+                    Text(error)
+                        .foregroundStyle(.red)
+                }
+            }
+            HStack {
+                Spacer()
+                Button(session.isSaved ? "Close" : "Cancel") {
+                    layout.collectionSession = nil
+                }
+                .keyboardShortcut(.cancelAction)
+                if !session.isSaved {
+                    Button("Save") {
+                        save()
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(session.isReadingFile || !session.isCurrent(store: store, layout: layout))
+                }
+            }
+        }
+        .padding(24)
+        .frame(width: 460)
+        .onAppear { isLinkFocused = true }
+        .onChange(of: session.source) { _, source in
+            message = nil
+            isLinkFocused = source == .link
+        }
+        .fileImporter(isPresented: $isPickingFile, allowedContentTypes: [.item]) { result in
+            guard session.isCurrent(store: store, layout: layout) else { return }
+            switch result {
+            case .success(let url):
+                message = nil
+                fileURL = url
+            case .failure(let error):
+                message = error.localizedDescription
+            }
+        }
+        .task(id: fileURL) {
+            if let fileURL {
+                await session.loadFile(fileURL, store: store, layout: layout)
+                if !Task.isCancelled {
+                    self.fileURL = nil
+                }
+            }
+        }
+    }
+
+    private var fields: some View {
+        Form {
+            Picker("Source", selection: $session.source) {
+                Text("Web Link").tag(MacCollectionSession.Source.link)
+                Text("File").tag(MacCollectionSession.Source.file)
+            }
+            .pickerStyle(.segmented)
+
+            switch session.source {
+            case .link:
+                TextField("URL", text: $session.link, prompt: Text("https://example.com"))
+                    .focused($isLinkFocused)
+            case .file:
+                LabeledContent("File") {
+                    HStack {
+                        if session.isReadingFile {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else if let filename = session.filePayload?.defaultTitle {
+                            Text(filename)
+                                .lineLimit(1)
+                        }
+                        Button("Choose File…") {
+                            isPickingFile = true
+                        }
+                        .disabled(session.isReadingFile)
+                    }
+                }
+            }
+
+            TextField("Title", text: $session.title, prompt: Text("Optional"))
+            Picker("Folder", selection: $session.destination) {
+                if session.destination == .unspecified {
+                    Text("Choose a Non-Vault Destination").tag(MacCollectionSession.Destination.unspecified)
+                }
+                Text("No Folder").tag(MacCollectionSession.Destination.root)
+                ForEach(store.folders.filter { !store.isFolderVaultIsolated($0.id) }) { folder in
+                    Text(folder.name).tag(MacCollectionSession.Destination.folder(folder.id))
+                }
+            }
+            TextField("Tags", text: $session.tags, prompt: Text("Comma-separated"))
+        }
+        .formStyle(.columns)
+    }
+
+    private func save() {
+        do {
+            let result = try WorkspaceCommandDispatcher(store: store, layout: layout).saveCollection(session)
+            if !result.opened {
+                let confirmation = "Saved “\(result.item.item.title)”. The current note is still open."
+                message = store.lastError.map { "\(confirmation) \($0)" } ?? confirmation
+            }
+        } catch {
+            message = error.localizedDescription
+        }
+    }
+}
+#endif

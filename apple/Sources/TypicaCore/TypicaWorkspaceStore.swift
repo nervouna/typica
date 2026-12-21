@@ -359,6 +359,21 @@ public final class TypicaWorkspaceStore {
         }
     }
 
+    #if os(macOS)
+    public func refreshAfterLocalIngestion() {
+        guard !isAppLocked else { return }
+        do {
+            syncStatus.outboxPending = try bridge.outboxPendingCount()
+            tags = try bridge.listTags()
+            try reloadFilteredItems()
+            try refreshSearchHitsIfActive()
+            notifyItemsReloaded()
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+    #endif
+
     public func scheduleBackgroundRefresh() {
         guard !isAppLocked else {
             return
