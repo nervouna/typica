@@ -558,6 +558,7 @@ export function main() {
 
   const gateTests = [
     "scripts/tests/check-gates.test.mjs",
+    "scripts/tests/tick-lock.test.mjs",
     "scripts/tests/check-benchmarks.test.mjs",
     "scripts/tests/cross-client-parity.test.mjs",
     "scripts/tests/backend-deploy-readiness.test.mjs",

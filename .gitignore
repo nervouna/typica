@@ -21,3 +21,4 @@ coverage/
 *.log
 apple/Generated/
 *.xcframework/
+/.agents/skills/orchestrate/

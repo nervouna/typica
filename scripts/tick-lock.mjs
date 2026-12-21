@@ -1,227 +1,154 @@
-import crypto from "node:crypto";
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { parseArgs, promisify } from "node:util";
 
-const ROOT = process.cwd();
-const WORKTREES_DIR = path.join(ROOT, ".worktrees");
-const LOCK_PATH = path.join(WORKTREES_DIR, ".tick.lock");
 const DEFAULT_TTL_SECONDS = 3300;
 const DEFAULT_BUDGET_SECONDS = 2100;
-const CONVERSATION_PROBE_TIMEOUT_MS = 2000;
+
+async function mainCheckout() {
+  const { stdout } = await promisify(execFile)("git", ["worktree", "list", "--porcelain", "-z"], { encoding: "utf8" });
+  const first = stdout.split("\0", 1)[0];
+  if (!first.startsWith("worktree ")) throw new Error("missing_main_checkout");
+  return first.slice("worktree ".length);
+}
 
 function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) {
-    return false;
-  }
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    return err.code !== "ESRCH";
   }
 }
 
-function readLock() {
-  if (!fs.existsSync(LOCK_PATH)) {
-    return null;
-  }
+function readLock(lockPath) {
   try {
-    return JSON.parse(fs.readFileSync(LOCK_PATH, "utf8"));
-  } catch {
-    return { corrupt: true };
+    const data = fs.readFileSync(lockPath, "utf8");
+    try {
+      const lock = JSON.parse(data);
+      if (typeof lock?.owner === "string" && lock.owner && Number.isFinite(Date.parse(lock.acquiredAt))) {
+        return lock;
+      }
+    } catch {
+    }
+    return { corrupt: true, acquiredAt: fs.statSync(lockPath).mtime.toISOString() };
+  } catch (err) {
+    if (err.code === "ENOENT") return null;
+    throw err;
   }
 }
 
-async function probeConversationAlive(conversationId) {
-  if (!conversationId) {
-    return { checked: false, alive: true, reason: null };
-  }
-  if (process.env.ANTIGRAVITY_CONVERSATION_ID && conversationId === process.env.ANTIGRAVITY_CONVERSATION_ID) {
-    return { checked: true, alive: true, reason: "self_conversation" };
-  }
-  const address = process.env.ANTIGRAVITY_LS_ADDRESS;
-  const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
-  if (!address || !csrf) {
-    return { checked: false, alive: true, reason: null };
-  }
-  try {
-    const response = await fetch(`http://${address}/product.v1.ConversationService/GetConversation`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Connect-Protocol-Version": "1",
-        "x-antigravity-csrf-token": csrf,
-      },
-      body: JSON.stringify({ conversationId }),
-      signal: AbortSignal.timeout(CONVERSATION_PROBE_TIMEOUT_MS),
-    });
-    if (response.status === 404) {
-      return { checked: true, alive: false, reason: "conversation_not_found" };
-    }
-    if (!response.ok) {
-      return { checked: false, alive: true, reason: null };
-    }
-    const data = await response.json();
-    const runState = data?.state?.runState;
-    if (runState === "RUN_STATE_IDLE") {
-      return { checked: true, alive: false, reason: "conversation_idle" };
-    }
-    return { checked: true, alive: true, reason: runState ?? "running" };
-  } catch {
-    return { checked: false, alive: true, reason: null };
-  }
-}
-
-async function computeTiming(lock, fallbackTtl, fallbackBudget) {
-  const ttlSeconds = Number.isFinite(lock?.ttlSeconds) ? lock.ttlSeconds : fallbackTtl;
-  const softBudgetSeconds = Number.isFinite(lock?.softBudgetSeconds) ? lock.softBudgetSeconds : fallbackBudget;
-  const elapsedSeconds = (Date.now() - Date.parse(lock?.acquiredAt ?? "")) / 1000;
-  const validElapsed = Number.isFinite(elapsedSeconds) && elapsedSeconds >= 0;
-
+function computeTiming(lock) {
+  const ttlSeconds = Number.isFinite(lock.ttlSeconds) ? lock.ttlSeconds : DEFAULT_TTL_SECONDS;
+  const softBudgetSeconds = Number.isFinite(lock.softBudgetSeconds) ? lock.softBudgetSeconds : DEFAULT_BUDGET_SECONDS;
+  const elapsed = Math.max(0, (Date.now() - Date.parse(lock.acquiredAt)) / 1000);
   let staleReason = null;
-  if (!lock || lock.corrupt) {
-    staleReason = "corrupt_lock";
-  } else if (!validElapsed || elapsedSeconds > ttlSeconds) {
-    staleReason = "ttl_expired";
-  } else if (lock.holderPid && !isPidAlive(lock.holderPid)) {
+  if (elapsed >= ttlSeconds) {
+    staleReason = lock.corrupt ? "corrupt_lock" : "ttl_expired";
+  } else if (Number.isInteger(lock.holderPid) && lock.holderPid > 0 && !isPidAlive(lock.holderPid)) {
     staleReason = "pid_dead";
-  } else if (lock.conversationId) {
-    const probe = await probeConversationAlive(lock.conversationId);
-    if (probe.checked && !probe.alive) {
-      staleReason = probe.reason;
-    }
   }
-
-  const stale = staleReason !== null;
-  const roundedElapsed = validElapsed ? Math.floor(elapsedSeconds) : null;
-  const remainingBudgetSeconds = validElapsed ? Math.max(0, Math.floor(softBudgetSeconds - elapsedSeconds)) : 0;
-  const remainingTtlSeconds = validElapsed ? Math.max(0, Math.floor(ttlSeconds - elapsedSeconds)) : 0;
-  const canDispatch = !stale && validElapsed && elapsedSeconds < softBudgetSeconds;
   return {
-    stale,
+    stale: staleReason !== null,
     staleReason,
-    elapsedSeconds: roundedElapsed,
+    elapsedSeconds: Math.floor(elapsed),
     softBudgetSeconds,
     ttlSeconds,
-    remainingBudgetSeconds,
-    remainingTtlSeconds,
-    canDispatch,
+    remainingBudgetSeconds: Math.max(0, Math.floor(softBudgetSeconds - elapsed)),
+    remainingTtlSeconds: Math.max(0, Math.floor(ttlSeconds - elapsed)),
+    canDispatch: !lock.corrupt && !staleReason && elapsed < softBudgetSeconds,
   };
 }
 
-function parseArg(flag, fallback) {
-  const idx = process.argv.indexOf(flag);
-  if (idx === -1 || idx + 1 >= process.argv.length) {
-    return fallback;
-  }
-  return process.argv[idx + 1];
+function reply(code, result) {
+  process.exitCode = code;
+  console.log(JSON.stringify(result));
 }
 
-async function acquire() {
-  const ttlSeconds = Number(parseArg("--ttl", String(DEFAULT_TTL_SECONDS)));
-  const softBudgetSeconds = Number(parseArg("--budget", String(DEFAULT_BUDGET_SECONDS)));
-  const owner = parseArg("--owner", `tick-${crypto.randomUUID()}`);
-  const holderPid = Number(parseArg("--pid", "0"));
-  const conversationId = parseArg("--conversation-id", process.env.ANTIGRAVITY_CONVERSATION_ID ?? "");
-  fs.mkdirSync(WORKTREES_DIR, { recursive: true });
-
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const fd = fs.openSync(LOCK_PATH, "wx");
-      const payload = {
-        owner,
-        holderPid,
-        conversationId: conversationId || null,
-        acquiredAt: new Date().toISOString(),
-        softBudgetSeconds,
-        ttlSeconds,
-      };
-      fs.writeFileSync(fd, JSON.stringify(payload, null, 2) + "\n", "utf8");
-      fs.closeSync(fd);
-      console.log(JSON.stringify({ acquired: true, lockPath: LOCK_PATH, ...payload }));
-      return;
-    } catch (err) {
-      if (err && err.code !== "EEXIST") {
-        throw err;
-      }
-      const existing = readLock();
-      const timing = await computeTiming(existing, ttlSeconds, softBudgetSeconds);
-      if (timing.stale) {
-        try {
-          fs.unlinkSync(LOCK_PATH);
-        } catch {
-        }
-        continue;
-      }
-      console.log(JSON.stringify({ acquired: false, lockPath: LOCK_PATH, existing, ...timing }));
-      process.exit(2);
-    }
+function acquire(lockPath, existing, timing, args) {
+  if (existing && !timing.stale) {
+    return reply(2, { acquired: false, lockPath, existing, ...timing });
   }
-  console.log(JSON.stringify({ acquired: false, lockPath: LOCK_PATH, reason: "contention" }));
-  process.exit(2);
+  const ttlSeconds = Number(args.ttl ?? DEFAULT_TTL_SECONDS);
+  const softBudgetSeconds = Number(args.budget ?? DEFAULT_BUDGET_SECONDS);
+  const holderPid = Number(args.pid ?? 0);
+  if (![ttlSeconds, softBudgetSeconds].every((n) => Number.isFinite(n) && n >= 0) ||
+      !Number.isSafeInteger(holderPid) || holderPid < 0 || holderPid > 2147483647) {
+    return reply(1, { acquired: false, reason: "invalid_lock_options" });
+  }
+  const payload = {
+    owner: args.owner || `tick-${randomUUID()}`,
+    holderPid,
+    threadId: process.env.CODEX_THREAD_ID || null,
+    acquiredAt: new Date().toISOString(),
+    softBudgetSeconds,
+    ttlSeconds,
+  };
+  const temp = `${lockPath}.${randomUUID()}`;
+  try {
+    fs.writeFileSync(temp, JSON.stringify(payload, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+    if (existing) fs.renameSync(temp, lockPath);
+    else fs.linkSync(temp, lockPath);
+  } catch (err) {
+    if (err.code === "EEXIST") return reply(2, { acquired: false, lockPath, reason: "contention" });
+    throw err;
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
+  reply(0, { acquired: true, lockPath, ...payload });
 }
 
-async function check() {
-  const owner = parseArg("--owner", "");
-  const existing = readLock();
+function run(cmd, lockPath, args) {
+  const existing = readLock(lockPath);
+  const timing = existing && computeTiming(existing);
+  if (cmd === "acquire") return acquire(lockPath, existing, timing, args);
+  if (cmd === "status") {
+    if (!existing) return reply(0, { locked: false, canDispatch: true, lockPath });
+    return reply(0, { locked: !timing.stale, lockPath, existing, ...timing });
+  }
   if (!existing) {
-    console.log(JSON.stringify({ ok: false, canDispatch: false, reason: "missing_lock" }));
-    process.exit(1);
+    if (cmd === "release") return reply(0, { released: true, existed: false });
+    return reply(1, { ok: false, canDispatch: false, reason: "missing_lock" });
   }
-  if (owner && existing.owner && existing.owner !== owner) {
-    console.log(JSON.stringify({ ok: false, canDispatch: false, reason: "owner_mismatch", existing }));
-    process.exit(3);
+  if (!args.owner || args.owner !== existing.owner) {
+    const failure = cmd === "release" ? { released: false } : { ok: false, canDispatch: false };
+    return reply(3, { ...failure, reason: "owner_mismatch", existing });
   }
-  const timing = await computeTiming(existing, DEFAULT_TTL_SECONDS, DEFAULT_BUDGET_SECONDS);
+  if (cmd === "release") {
+    fs.unlinkSync(lockPath);
+    return reply(0, { released: true, existed: true, removed: existing });
+  }
   if (timing.stale) {
-    console.log(JSON.stringify({ ok: false, reason: timing.staleReason ?? "stale_lock", existing, ...timing }));
-    process.exit(1);
+    return reply(1, { ok: false, reason: timing.staleReason, existing, ...timing });
   }
-  console.log(JSON.stringify({ ok: true, owner: existing.owner, ...timing }));
-  if (!timing.canDispatch) {
-    process.exit(4);
-  }
-}
-
-function release() {
-  const owner = parseArg("--owner", "");
-  const existing = readLock();
-  if (!existing) {
-    console.log(JSON.stringify({ released: true, existed: false }));
-    return;
-  }
-  if (owner && existing.owner && existing.owner !== owner) {
-    console.log(JSON.stringify({ released: false, reason: "owner_mismatch", existing }));
-    process.exit(3);
-  }
-  fs.unlinkSync(LOCK_PATH);
-  console.log(JSON.stringify({ released: true, existed: true, removed: existing }));
-}
-
-async function status() {
-  const existing = readLock();
-  if (!existing) {
-    console.log(JSON.stringify({ locked: false, canDispatch: true, lockPath: LOCK_PATH }));
-    return;
-  }
-  const timing = await computeTiming(existing, DEFAULT_TTL_SECONDS, DEFAULT_BUDGET_SECONDS);
-  console.log(JSON.stringify({ locked: !timing.stale, lockPath: LOCK_PATH, existing, ...timing }));
+  reply(timing.canDispatch ? 0 : 4, { ok: true, owner: existing.owner, ...timing });
 }
 
 async function main() {
   const cmd = process.argv[2];
-  if (cmd === "acquire") {
-    await acquire();
-  } else if (cmd === "check") {
-    await check();
-  } else if (cmd === "release") {
-    release();
-  } else if (cmd === "status") {
-    await status();
-  } else {
-    console.error("usage: node scripts/tick-lock.mjs <acquire|check|release|status> [--owner ID] [--pid PID] [--conversation-id ID] [--budget SEC] [--ttl SEC]");
-    process.exit(1);
+  if (!["acquire", "check", "release", "status"].includes(cmd)) {
+    throw new Error("usage: node scripts/tick-lock.mjs <acquire|check|release|status> [--owner ID] [--pid PID] [--budget SEC] [--ttl SEC]");
+  }
+  const { values } = parseArgs({
+    args: process.argv.slice(3),
+    options: { owner: { type: "string" }, pid: { type: "string" }, ttl: { type: "string" }, budget: { type: "string" } },
+  });
+  const dir = path.join(await mainCheckout(), ".worktrees");
+  fs.mkdirSync(dir, { recursive: true });
+  const guard = new DatabaseSync(path.join(dir, ".tick-guard.sqlite"));
+  try {
+    guard.exec("PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE");
+    run(cmd, path.join(dir, ".tick.lock"), values);
+  } finally {
+    guard.close();
   }
 }
 
-main();
+try {
+  await main();
+} catch (err) {
+  reply(1, { ok: false, reason: err.message });
+}
