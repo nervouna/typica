@@ -394,12 +394,179 @@ const UI_ONLY_APP_COMMANDS = new Set([
   "app.lock_workspace",
 ]);
 
+function sliceBetween(content, startMarker, endMarker, fromIdx = 0) {
+  const start = content.indexOf(startMarker, fromIdx);
+  assert.notEqual(start, -1, `Missing start marker ${startMarker}`);
+  const end = content.indexOf(endMarker, start + startMarker.length);
+  assert.notEqual(end, -1, `Missing end marker ${endMarker}`);
+  return content.slice(start, end);
+}
+
 function commandIdToRustVariant(cmdId) {
   return cmdId
     .split(".")
     .flatMap((seg) => seg.split("_"))
     .map((p) => p[0].toUpperCase() + p.slice(1))
     .join("");
+}
+
+function extractAppleHandledCommands(dispatcherSrc, editingCommandsSrc) {
+  const dispatcherSwitch = sliceBetween(
+    dispatcherSrc,
+    "switch commandId {",
+    "\n        layout.closeCommandPalette()"
+  );
+  const directDict = sliceBetween(
+    editingCommandsSrc,
+    "private static let directLineOperators",
+    "private var registerEntries"
+  );
+  const executeIdx = editingCommandsSrc.indexOf("public func execute(");
+  assert.notEqual(executeIdx, -1, "Missing public func execute( in TypicaEditingCommands.swift");
+  const editorSwitch = sliceBetween(
+    editingCommandsSrc,
+    "switch commandId {",
+    "private func clearVisualSelection",
+    executeIdx
+  );
+  const motionIdx = editingCommandsSrc.indexOf("private func resolveMotion(");
+  assert.notEqual(motionIdx, -1, "Missing private func resolveMotion( in TypicaEditingCommands.swift");
+  const motionSwitch = sliceBetween(
+    editingCommandsSrc,
+    "switch invocation.commandId {",
+    "\n        default:",
+    motionIdx
+  );
+
+  const handled = new Set();
+  for (const block of [dispatcherSwitch, editorSwitch, motionSwitch]) {
+    for (const m of block.matchAll(/\bcase\s+([^\n:]+):/g)) {
+      for (const s of m[1].matchAll(/"([a-z0-9_.]+)"/g)) {
+        handled.add(s[1]);
+      }
+    }
+  }
+  for (const m of directDict.matchAll(/"([a-z0-9_.]+)"\s*:/g)) {
+    handled.add(m[1]);
+  }
+  return handled;
+}
+
+function extractAndroidHandledCommands(workspaceStateSrc, imeEditorSrc) {
+  const dispatchIdx = workspaceStateSrc.indexOf("fun dispatchCommand(commandId: String)");
+  assert.notEqual(dispatchIdx, -1, "Missing fun dispatchCommand(commandId: String) in TypicaWorkspaceState.kt");
+  const workspaceWhen = sliceBetween(workspaceStateSrc, "when (commandId) {", "closeCommandPalette()", dispatchIdx);
+
+  const repeatBlock = sliceBetween(imeEditorSrc, 'if (cmdId == "vim.repeat_last") {', "val outcome = when {");
+  const mainWhen = sliceBetween(imeEditorSrc, "val outcome = when {", "else -> {");
+  const simpleIdx = imeEditorSrc.indexOf("private fun applySimpleCommand(");
+  assert.notEqual(simpleIdx, -1, "Missing applySimpleCommand in TypicaMarkdownImeEditor.kt");
+  const simpleWhen = sliceBetween(imeEditorSrc, "return when (cmdId) {", "else -> KeymapInvocationDispatcher", simpleIdx);
+  const opIdx = imeEditorSrc.indexOf("private fun resolveOperator(");
+  assert.notEqual(opIdx, -1, "Missing resolveOperator in TypicaMarkdownImeEditor.kt");
+  const opWhen = sliceBetween(imeEditorSrc, "return when (invocation.commandId) {", "else -> null", opIdx);
+  const motionIdx = imeEditorSrc.indexOf("private fun resolveMotion(");
+  assert.notEqual(motionIdx, -1, "Missing resolveMotion in TypicaMarkdownImeEditor.kt");
+  const motionWhen = sliceBetween(imeEditorSrc, "return when (invocation.commandId) {", "else -> null", motionIdx);
+
+  const handled = new Set();
+  for (const block of [workspaceWhen, simpleWhen, opWhen, motionWhen]) {
+    for (const line of block.split(/\r?\n/)) {
+      const arrowIdx = line.indexOf("->");
+      const target = arrowIdx !== -1 ? line.slice(0, arrowIdx) : line;
+      if (/^\s*(?:"[a-z0-9_.]+"|[,])/.test(target)) {
+        for (const s of target.matchAll(/"([a-z0-9_.]+)"/g)) {
+          handled.add(s[1]);
+        }
+      }
+    }
+  }
+  for (const block of [repeatBlock, mainWhen]) {
+    for (const m of block.matchAll(/cmdId\s*==\s*"([a-z0-9_.]+)"/g)) {
+      handled.add(m[1]);
+    }
+  }
+  return handled;
+}
+
+function extractLinuxHandledVariants(vimEditorSrc, emacsEditorSrc, workspaceSrc, appSrc) {
+  const vimIf = sliceBetween(vimEditorSrc, "fn execute_inner(", "match invocation.command {");
+  const vimMatch = sliceBetween(vimEditorSrc, "match invocation.command {", "fn handle_insert_newline");
+  const vimOp = sliceBetween(vimEditorSrc, "fn resolve_operator_and_target(", "fn line_start_at");
+  const emacsMatch = sliceBetween(emacsEditorSrc, "match invocation.command {", "fn resolve_region");
+  const workspaceMatch = sliceBetween(workspaceSrc, "let handled = match invocation.command {", "if handled {");
+  const appDispatchIdx = appSrc.indexOf("fn dispatch_command_invocation(");
+  assert.notEqual(appDispatchIdx, -1, "Missing fn dispatch_command_invocation in app.rs");
+  const appDispatchMatch = sliceBetween(appSrc, "match inv.command {", "fn apply_editor_command(", appDispatchIdx);
+  const appEditorIdx = appSrc.indexOf("fn apply_editor_command(");
+  assert.notEqual(appEditorIdx, -1, "Missing fn apply_editor_command in app.rs");
+  const appEditorMatch = sliceBetween(appSrc, "match inv.command {", "fn write_export_atomically", appEditorIdx);
+
+  const appDispatchArms = [];
+  const armRe = /((?:\s*\|?\s*CommandId::[A-Za-z0-9]+\s*)+)=>\s*([\s\S]*?)(?=\n            (?:\||CommandId::|_ =>))/g;
+  for (const m of appDispatchMatch.matchAll(armRe)) {
+    if (!m[2].includes(".dispatch_command")) {
+      appDispatchArms.push(`${m[1]}=>`);
+    }
+  }
+
+  const handled = new Set();
+  for (const block of [vimMatch, vimOp, emacsMatch, workspaceMatch, appDispatchArms.join("\n"), appEditorMatch]) {
+    for (const line of block.split(/\r?\n/)) {
+      if (line.includes("match ") || line.includes("=>")) {
+        const prefix = line.includes("=>") ? line.slice(0, line.indexOf("=>")) : line;
+        for (const m of prefix.matchAll(/CommandId::([A-Za-z0-9]+)/g)) {
+          handled.add(m[1]);
+        }
+      } else if (/^\s*\|?\s*CommandId::/.test(line)) {
+        for (const m of line.matchAll(/CommandId::([A-Za-z0-9]+)/g)) {
+          handled.add(m[1]);
+        }
+      }
+    }
+  }
+  for (const m of vimIf.matchAll(/invocation\.command\s*==\s*CommandId::([A-Za-z0-9]+)/g)) {
+    handled.add(m[1]);
+  }
+  return handled;
+}
+
+function extractWindowsHandledCommands(dispatcherSrc, editingCommandsSrc) {
+  const dispatcherSwitch = sliceBetween(
+    dispatcherSrc,
+    "switch (commandId.Trim())",
+    "public bool CommitPendingDraftIfNeeded"
+  );
+  const directDict = sliceBetween(
+    editingCommandsSrc,
+    "DirectLineOperators =",
+    "private readonly Dictionary<string, RegisterValue>"
+  );
+  const executeIdx = editingCommandsSrc.indexOf("public void Execute(");
+  assert.notEqual(executeIdx, -1, "Missing public void Execute( in TypicaEditingCommands.cs");
+  const editorSwitch = sliceBetween(editingCommandsSrc, "switch (commandId)", "private bool ExecuteOperator", executeIdx);
+  const motionIdx = editingCommandsSrc.indexOf("private static FfiVimMotion? ResolveMotion(");
+  assert.notEqual(motionIdx, -1, "Missing ResolveMotion in TypicaEditingCommands.cs");
+  const motionExpr = sliceBetween(editingCommandsSrc, "return invocation.CommandId switch", "_ => null", motionIdx);
+
+  const handled = new Set();
+  for (const block of [dispatcherSwitch, editorSwitch]) {
+    for (const m of block.matchAll(/\bcase\s+"([a-z0-9_.]+)"\s*:/g)) {
+      handled.add(m[1]);
+    }
+  }
+  for (const m of directDict.matchAll(/\["([a-z0-9_.]+)"\]\s*=/g)) {
+    handled.add(m[1]);
+  }
+  for (const line of motionExpr.split(/\r?\n/)) {
+    const arrowIdx = line.indexOf("=>");
+    if (arrowIdx !== -1) {
+      for (const s of line.slice(0, arrowIdx).matchAll(/"([a-z0-9_.]+)"/g)) {
+        handled.add(s[1]);
+      }
+    }
+  }
+  return handled;
 }
 
 export function verifyKeymapParity(inputs) {
@@ -553,6 +720,36 @@ export function verifyKeymapParity(inputs) {
     assert.ok(
       inputs.windowsEditingCommands.includes(`"${cmdId}"`),
       `windows TypicaEditingCommands.cs missing direct Vim command ${cmdId}`
+    );
+  }
+
+  const appleHandled = extractAppleHandledCommands(inputs.appleDispatcher, inputs.appleEditingCommands);
+  const androidHandled = extractAndroidHandledCommands(inputs.androidWorkspaceState, inputs.androidImeEditor);
+  const linuxHandled = extractLinuxHandledVariants(
+    inputs.linuxVimEditor,
+    inputs.linuxEmacsEditor,
+    inputs.linuxWorkspace,
+    inputs.linuxApp
+  );
+  const windowsHandled = extractWindowsHandledCommands(inputs.windowsDispatcher, inputs.windowsEditingCommands);
+
+  for (const cmdId of expectedCommandIds) {
+    assert.ok(
+      appleHandled.has(cmdId),
+      `apple TypicaEditingCommands.swift / WorkspaceCommandDispatcher.swift missing handler for command ${cmdId}`
+    );
+    assert.ok(
+      androidHandled.has(cmdId),
+      `android TypicaMarkdownImeEditor.kt / TypicaWorkspaceState.kt missing handler for command ${cmdId}`
+    );
+    const rustVariant = commandIdToRustVariant(cmdId);
+    assert.ok(
+      linuxHandled.has(rustVariant),
+      `linux vim_editor.rs / emacs_editor.rs / workspace.rs / app.rs missing handler for CommandId::${rustVariant} (${cmdId})`
+    );
+    assert.ok(
+      windowsHandled.has(cmdId),
+      `windows TypicaEditingCommands.cs / WorkspaceCommandDispatcher.cs missing handler for command ${cmdId}`
     );
   }
 
@@ -1294,6 +1491,252 @@ function extractWindowsSendJsonCalls(content) {
   return calls;
 }
 
+function assertClientEndpointsPresent(calls, requiredKeys, sourceLabel, requireBearer = true) {
+  for (const key of requiredKeys) {
+    const matches = calls.filter((c) => `${c.method} ${c.path}` === key);
+    assert.ok(matches.length > 0, `${sourceLabel} missing endpoint ${key}`);
+    if (requireBearer) {
+      assert.ok(
+        matches.every((c) => c.sendsBearerAuth === true),
+        `${sourceLabel} ${key} must send bearerAuth token`
+      );
+    }
+  }
+}
+
+function extractSwiftShareUploaderCalls(content) {
+  const uploaderStart = content.indexOf("public struct ShareBackgroundUploader");
+  assert.notEqual(uploaderStart, -1, "Missing ShareBackgroundUploader in ShareIngestionCoordinator.swift");
+  const block = content.slice(uploaderStart);
+
+  const presignBody = sliceBetween(block, "private func requestPresign(", "private func uploadMultipartAndCommit(");
+  const uploadMultipartBody = sliceBetween(block, "private func uploadMultipartAndCommit(", "private func createMultipartUpload(");
+  const createMultipartBody = sliceBetween(block, "private func createMultipartUpload(", "private func uploadMultipartParts(");
+  const partsBody = sliceBetween(block, "private func uploadMultipartParts(", "private func completeMultipartUpload(");
+  const completeBody = sliceBetween(block, "private func completeMultipartUpload(", "private func bestEffortAbortMultipartUpload(");
+  const abortBody = sliceBetween(block, "private func bestEffortAbortMultipartUpload(", "private func uploadBytes(");
+  const uploadBytesBody = sliceBetween(block, "private func uploadBytes(", "private func commitBlob(");
+  const commitBody = sliceBetween(block, "private func commitBlob(", "\n}");
+
+  const calls = [];
+  const checkAuth = (body, sameOrigin = false) =>
+    body.includes('setValue("Bearer \\(token)", forHTTPHeaderField: "Authorization")') &&
+    (!sameOrigin || body.includes("Self.isSameOrigin("));
+
+  if (presignBody.includes('appendingPathComponent("v1/blobs/presign")')) {
+    const m = presignBody.match(/request\.httpMethod\s*=\s*"([^"]+)"/);
+    assert.ok(m, "apple requestPresign missing httpMethod");
+    calls.push({ method: m[1], path: "/v1/blobs/presign", sendsBearerAuth: checkAuth(presignBody, false) });
+  }
+  if (block.includes('defaultPath: "v1/blobs/upload/\\(sha256)"') || block.includes('v1/blobs/upload/\\(sha256)')) {
+    const m = uploadBytesBody.match(/request\.httpMethod\s*=\s*"([^"]+)"/);
+    assert.ok(m, "apple uploadBytes missing httpMethod");
+    calls.push({ method: m[1], path: "/v1/blobs/upload/{sha256}", sendsBearerAuth: checkAuth(uploadBytesBody, true) });
+  }
+  if (block.includes('defaultPath: "v1/blobs/commit"')) {
+    const m = commitBody.match(/request\.httpMethod\s*=\s*"([^"]+)"/);
+    assert.ok(m, "apple commitBlob missing httpMethod");
+    calls.push({ method: m[1], path: "/v1/blobs/commit", sendsBearerAuth: checkAuth(commitBody, true) });
+  }
+  if (uploadMultipartBody.includes('defaultPath: "v1/blobs/multipart/create"')) {
+    const m = createMultipartBody.match(/request\.httpMethod\s*=\s*"([^"]+)"/);
+    assert.ok(m, "apple createMultipartUpload missing httpMethod");
+    calls.push({ method: m[1], path: "/v1/blobs/multipart/create", sendsBearerAuth: checkAuth(createMultipartBody, true) });
+  }
+  if (partsBody.includes('suffixSegments: ["part", "\\(partNumber)"]')) {
+    const m = partsBody.match(/request\.httpMethod\s*=\s*"([^"]+)"/);
+    assert.ok(m, "apple uploadMultipartParts missing httpMethod");
+    calls.push({
+      method: m[1],
+      path: "/v1/blobs/multipart/{uploadId}/part/{partNumber}",
+      sendsBearerAuth: checkAuth(partsBody, false),
+    });
+  }
+  if (completeBody.includes('suffixSegments: ["complete"]')) {
+    const m = completeBody.match(/request\.httpMethod\s*=\s*"([^"]+)"/);
+    assert.ok(m, "apple completeMultipartUpload missing httpMethod");
+    calls.push({
+      method: m[1],
+      path: "/v1/blobs/multipart/{uploadId}/complete",
+      sendsBearerAuth: checkAuth(completeBody, false),
+    });
+  }
+  if (abortBody.includes("Self.multipartURL(")) {
+    const m = abortBody.match(/request\.httpMethod\s*=\s*"([^"]+)"/);
+    assert.ok(m, "apple bestEffortAbortMultipartUpload missing httpMethod");
+    calls.push({
+      method: m[1],
+      path: "/v1/blobs/multipart/{uploadId}",
+      sendsBearerAuth: checkAuth(abortBody, false),
+    });
+  }
+  return calls;
+}
+
+function extractKotlinShareUploaderCalls(shareCoordinator, endpointValidator) {
+  const presignBody = sliceBetween(shareCoordinator, "private suspend fun requestPresign(", "private suspend fun uploadMultipartAndCommit(");
+  const uploadMultipartBody = sliceBetween(shareCoordinator, "private suspend fun uploadMultipartAndCommit(", "private suspend fun createMultipartUpload(");
+  const createBody = sliceBetween(shareCoordinator, "private suspend fun createMultipartUpload(", "private suspend fun uploadMultipartParts(");
+  const partsBody = sliceBetween(shareCoordinator, "private suspend fun uploadMultipartParts(", "private suspend fun completeMultipartUpload(");
+  const completeBody = sliceBetween(shareCoordinator, "private suspend fun completeMultipartUpload(", "private suspend fun bestEffortAbortMultipartUpload(");
+  const abortBody = sliceBetween(shareCoordinator, "private suspend fun bestEffortAbortMultipartUpload(", "private suspend fun uploadBytes(");
+  const uploadBytesBody = sliceBetween(shareCoordinator, "private suspend fun uploadBytes(", "private suspend fun commitBlob(");
+  const commitBody = sliceBetween(shareCoordinator, "private suspend fun commitBlob(", "private suspend fun uploadThumbnail(");
+  const thumbBody = sliceBetween(shareCoordinator, "private suspend fun uploadThumbnail(", "private fun resolveEndpointUri(");
+
+  const calls = [];
+  const checkMapAuth = (body) => body.includes('"Authorization" to "Bearer $token"');
+  const checkSameOriginAuth = (body) =>
+    body.includes("isSameOrigin(") && body.includes('headers["Authorization"] = "Bearer $token"');
+
+  if (presignBody.includes("/v1/blobs/presign")) {
+    const m = presignBody.match(/method\s*=\s*"([^"]+)"/);
+    assert.ok(m, "android requestPresign missing method");
+    calls.push({ method: m[1], path: "/v1/blobs/presign", sendsBearerAuth: checkMapAuth(presignBody) });
+  }
+  if (endpointValidator.includes("/v1/blobs/upload/$sha256")) {
+    const m = uploadBytesBody.match(/method\s*=\s*"([^"]+)"/);
+    assert.ok(m, "android uploadBytes missing method");
+    calls.push({ method: m[1], path: "/v1/blobs/upload/{sha256}", sendsBearerAuth: checkSameOriginAuth(uploadBytesBody) });
+  }
+  if (shareCoordinator.includes('"/v1/blobs/commit"')) {
+    const m = commitBody.match(/method\s*=\s*"([^"]+)"/);
+    assert.ok(m, "android commitBlob missing method");
+    calls.push({ method: m[1], path: "/v1/blobs/commit", sendsBearerAuth: checkSameOriginAuth(commitBody) });
+  }
+  if (uploadMultipartBody.includes('"/v1/blobs/multipart/create"')) {
+    const m = createBody.match(/method\s*=\s*"([^"]+)"/);
+    assert.ok(m, "android createMultipartUpload missing method");
+    calls.push({ method: m[1], path: "/v1/blobs/multipart/create", sendsBearerAuth: checkSameOriginAuth(createBody) });
+  }
+  if (partsBody.includes('suffixSegments = listOf("part"')) {
+    const m = partsBody.match(/method\s*=\s*"([^"]+)"/);
+    assert.ok(m, "android uploadMultipartParts missing method");
+    calls.push({
+      method: m[1],
+      path: "/v1/blobs/multipart/{uploadId}/part/{partNumber}",
+      sendsBearerAuth: checkMapAuth(partsBody),
+    });
+  }
+  if (completeBody.includes('suffixSegments = listOf("complete")')) {
+    const m = completeBody.match(/method\s*=\s*"([^"]+)"/);
+    assert.ok(m, "android completeMultipartUpload missing method");
+    calls.push({
+      method: m[1],
+      path: "/v1/blobs/multipart/{uploadId}/complete",
+      sendsBearerAuth: checkMapAuth(completeBody),
+    });
+  }
+  if (abortBody.includes("suffixSegments = emptyList()")) {
+    const m = abortBody.match(/method\s*=\s*"([^"]+)"/);
+    assert.ok(m, "android bestEffortAbortMultipartUpload missing method");
+    calls.push({
+      method: m[1],
+      path: "/v1/blobs/multipart/{uploadId}",
+      sendsBearerAuth: checkMapAuth(abortBody),
+    });
+  }
+  if (thumbBody.includes("/v1/blobs/thumb/$sha256")) {
+    const m = thumbBody.match(/method\s*=\s*"([^"]+)"/);
+    assert.ok(m, "android uploadThumbnail missing method");
+    calls.push({ method: m[1], path: "/v1/blobs/thumb/{sha256}", sendsBearerAuth: checkMapAuth(thumbBody) });
+  }
+  return calls;
+}
+
+function extractWindowsShareUploaderCalls(content) {
+  assert.ok(
+    content.includes('new AuthenticationHeaderValue("Bearer", bearerToken)'),
+    "windows ShareBackgroundUploader transport must attach Bearer header"
+  );
+  const uploadPendingBody = sliceBetween(content, "public async Task<int> UploadPendingBlobsAsync(", "public async Task<int> FlushStagedBlobsViaFfiAsync(");
+  const multipartBody = sliceBetween(content, "private async Task UploadMultipartAndCommitAsync(", "private async Task BestEffortAbortMultipartAsync(");
+  const abortBody = sliceBetween(content, "private async Task BestEffortAbortMultipartAsync(", "private async Task CommitBlobAsync(");
+  const commitBody = sliceBetween(content, "private async Task CommitBlobAsync(", "private static Uri BuildMultipartUri(");
+
+  const parseSendArgs = (body, urlIdent) => {
+    const idx = body.search(new RegExp(`_transport\\.SendAsync\\(\\s*HttpMethod\\.(?:Get|Post|Put|Patch|Delete),\\s*${urlIdent}\\b`));
+    if (idx === -1) {
+      return null;
+    }
+    const openIdx = body.indexOf("(", idx);
+    const closeIdx = findMatchingParen(body, openIdx);
+    assert.notEqual(closeIdx, -1, `Unclosed _transport.SendAsync(${urlIdent}) in ShareBackgroundUploader.cs`);
+    const args = splitTopLevelArgs(body.slice(openIdx + 1, closeIdx));
+    const methodMatch = args[0]?.match(/^HttpMethod\.(Get|Post|Put|Patch|Delete)$/);
+    assert.ok(methodMatch, `Missing HttpMethod in _transport.SendAsync(${urlIdent})`);
+    return { method: methodMatch[1].toUpperCase(), tokenArg: args[2] ?? "" };
+  };
+
+  const calls = [];
+  if (uploadPendingBody.includes('"v1/blobs/presign"')) {
+    const parsed = parseSendArgs(uploadPendingBody, "presignUri");
+    assert.ok(parsed, "windows UploadPendingBlobsAsync missing presign SendAsync");
+    calls.push({ method: parsed.method, path: "/v1/blobs/presign", sendsBearerAuth: parsed.tokenArg === "bearerToken" });
+  }
+  if (content.includes('$"v1/blobs/upload/{sha256}"')) {
+    const parsed = parseSendArgs(uploadPendingBody, "uploadUri");
+    assert.ok(parsed, "windows UploadPendingBlobsAsync missing upload SendAsync");
+    calls.push({
+      method: parsed.method,
+      path: "/v1/blobs/upload/{sha256}",
+      sendsBearerAuth: uploadPendingBody.includes("IsSameOrigin(uploadUri, baseUri)") && parsed.tokenArg === "uploadToken",
+    });
+  }
+  if (uploadPendingBody.includes('$"v1/blobs/thumb/{descriptor.Sha256}"')) {
+    const parsed = parseSendArgs(uploadPendingBody, "thumbUri");
+    assert.ok(parsed, "windows UploadPendingBlobsAsync missing thumb SendAsync");
+    calls.push({ method: parsed.method, path: "/v1/blobs/thumb/{sha256}", sendsBearerAuth: parsed.tokenArg === "bearerToken" });
+  }
+  if (content.includes('"v1/blobs/commit"')) {
+    const parsed = parseSendArgs(commitBody, "commitUri");
+    assert.ok(parsed, "windows CommitBlobAsync missing SendAsync");
+    calls.push({
+      method: parsed.method,
+      path: "/v1/blobs/commit",
+      sendsBearerAuth: commitBody.includes("IsSameOrigin(commitUri, baseUri)") && parsed.tokenArg === "commitToken",
+    });
+  }
+  if (multipartBody.includes('"v1/blobs/multipart/create"')) {
+    const parsed = parseSendArgs(multipartBody, "createUri");
+    assert.ok(parsed, "windows UploadMultipartAndCommitAsync missing create SendAsync");
+    calls.push({
+      method: parsed.method,
+      path: "/v1/blobs/multipart/create",
+      sendsBearerAuth:
+        parsed.tokenArg.includes("IsSameOrigin(createUri, baseUri)") && parsed.tokenArg.includes("bearerToken"),
+    });
+  }
+  if (multipartBody.includes('$"part/{partNumber}"')) {
+    const parsed = parseSendArgs(multipartBody, "partUri");
+    assert.ok(parsed, "windows UploadMultipartAndCommitAsync missing part SendAsync");
+    calls.push({
+      method: parsed.method,
+      path: "/v1/blobs/multipart/{uploadId}/part/{partNumber}",
+      sendsBearerAuth: parsed.tokenArg === "bearerToken",
+    });
+  }
+  if (multipartBody.includes('"complete"')) {
+    const parsed = parseSendArgs(multipartBody, "completeUri");
+    assert.ok(parsed, "windows UploadMultipartAndCommitAsync missing complete SendAsync");
+    calls.push({
+      method: parsed.method,
+      path: "/v1/blobs/multipart/{uploadId}/complete",
+      sendsBearerAuth: parsed.tokenArg === "bearerToken",
+    });
+  }
+  if (abortBody.includes("BuildMultipartUri(")) {
+    const parsed = parseSendArgs(abortBody, "abortUri");
+    assert.ok(parsed, "windows BestEffortAbortMultipartAsync missing abort SendAsync");
+    calls.push({
+      method: parsed.method,
+      path: "/v1/blobs/multipart/{uploadId}",
+      sendsBearerAuth: parsed.tokenArg === "bearerToken",
+    });
+  }
+  return calls;
+}
+
 export function verifyOpenApiParity(inputs) {
   const { globalSecurity, operations } = parseOpenApiSpec(inputs.openapiYaml);
   assert.ok(globalSecurity.includes("bearerAuth"), "openapi.yaml must default to bearerAuth");
@@ -1327,12 +1770,50 @@ export function verifyOpenApiParity(inputs) {
   for (const call of syncCalls) {
     assertOpenApiOperation(operations, call, "core/crates/typica-sync/src/client.rs");
   }
+  assertClientEndpointsPresent(
+    syncCalls,
+    [
+      "POST /v1/blobs/presign",
+      "POST /v1/blobs/commit",
+      "POST /v1/blobs/multipart/create",
+      "PUT /v1/blobs/multipart/{uploadId}/part/{partNumber}",
+      "POST /v1/blobs/multipart/{uploadId}/complete",
+      "DELETE /v1/blobs/multipart/{uploadId}",
+      "PUT /v1/blobs/thumb/{sha256}",
+      "GET /v1/blobs/{sha256}/thumb",
+      "GET /v1/blobs/{sha256}",
+      "GET /v1/config/{key}",
+      "PUT /v1/config/{key}",
+    ],
+    "core/crates/typica-sync/src/client.rs"
+  );
 
   const cliCalls = extractRustCliCalls(inputs.coreCliCommands);
   assert.ok(cliCalls.length >= 14, "core typica-cli commands.rs must expose OpenAPI CLI endpoints");
   for (const call of cliCalls) {
     assertOpenApiOperation(operations, call, "core/crates/typica-cli/src/commands.rs");
   }
+  assertClientEndpointsPresent(
+    cliCalls,
+    [
+      "POST /v1/auth/logout",
+      "GET /v1/auth/tokens",
+      "POST /v1/auth/tokens",
+      "DELETE /v1/auth/tokens/{id}",
+      "GET /v1/auth/passkeys",
+      "DELETE /v1/auth/passkeys/{id}",
+      "PUT /v1/auth/password",
+      "GET /v1/auth/vault/params",
+      "PUT /v1/auth/vault/setup",
+    ],
+    "core/crates/typica-cli/src/commands.rs"
+  );
+  assertClientEndpointsPresent(
+    cliCalls,
+    ["POST /v1/auth/login/password"],
+    "core/crates/typica-cli/src/commands.rs",
+    false
+  );
 
   const expectedShareEndpoints = ["GET /v1/shares", "POST /v1/shares", "DELETE /v1/shares/{slug}"];
   for (const [label, shareCalls] of [
@@ -1368,14 +1849,23 @@ export function verifyOpenApiParity(inputs) {
     "POST /v1/auth/logout",
     "POST /v1/auth/passkey/register/options",
     "POST /v1/auth/passkey/register/verify",
+    "GET /v1/auth/passkeys",
+    "DELETE /v1/auth/passkeys/{id}",
+    "PUT /v1/auth/password",
     "GET /v1/auth/tokens",
     "POST /v1/auth/tokens",
     "DELETE /v1/auth/tokens/{id}",
     "GET /v1/auth/vault/params",
     "PUT /v1/auth/vault/setup",
     "POST /v1/blobs/presign",
+    "POST /v1/blobs/multipart/create",
+    "PUT /v1/blobs/multipart/{uploadId}/part/{partNumber}",
+    "POST /v1/blobs/multipart/{uploadId}/complete",
+    "DELETE /v1/blobs/multipart/{uploadId}",
+    "PUT /v1/blobs/thumb/{sha256}",
     "PUT /v1/blobs/upload/{sha256}",
     "POST /v1/blobs/commit",
+    "GET /v1/blobs/{sha256}/thumb",
     "GET /v1/blobs/{sha256}",
   ];
   for (const key of expectedProtectedAuthEndpoints) {
@@ -1383,6 +1873,26 @@ export function verifyOpenApiParity(inputs) {
     assert.ok(op, `openapi.yaml missing ${key}`);
     assert.ok(op.security.includes("bearerAuth"), `${key} must require bearerAuth in openapi.yaml`);
   }
+
+  const requiredSharedNativeAuthEndpoints = [
+    "POST /v1/auth/setup",
+    "POST /v1/auth/login/password",
+    "POST /v1/auth/logout",
+    "GET /v1/auth/passkeys",
+    "DELETE /v1/auth/passkeys/{id}",
+    "PUT /v1/auth/password",
+    "GET /v1/auth/tokens",
+    "POST /v1/auth/tokens",
+    "DELETE /v1/auth/tokens/{id}",
+    "GET /v1/auth/vault/params",
+    "PUT /v1/auth/vault/setup",
+  ];
+  const requiredWebAuthnNativeAuthEndpoints = [
+    "POST /v1/auth/passkey/register/options",
+    "POST /v1/auth/passkey/register/verify",
+    "POST /v1/auth/passkey/login/options",
+    "POST /v1/auth/passkey/login/verify",
+  ];
 
   const appleCalls = extractSwiftSendJsonCalls(inputs.appleAuthClient);
   assert.ok(appleCalls.length >= 10, "apple auth client must expose full OpenAPI auth operations");
@@ -1392,8 +1902,17 @@ export function verifyOpenApiParity(inputs) {
     if (op.security.length === 0) {
       assert.equal(call.tokenExpr, "nil", `apple ${call.method} ${call.path} is public and must pass token: nil`);
     } else {
-      assert.notEqual(call.tokenExpr, "nil", `apple ${call.method} ${call.path} requires bearerAuth token`);
+      assert.ok(
+        call.tokenExpr !== "nil" && call.tokenExpr !== '""',
+        `apple ${call.method} ${call.path} requires bearerAuth token`
+      );
     }
+  }
+  for (const key of [...requiredSharedNativeAuthEndpoints, ...requiredWebAuthnNativeAuthEndpoints]) {
+    assert.ok(
+      appleCalls.some((c) => `${c.method} ${c.path}` === key),
+      `apple auth client missing ${key}`
+    );
   }
 
   const androidCalls = extractKotlinSendJsonCalls(inputs.androidAuthClient);
@@ -1404,8 +1923,17 @@ export function verifyOpenApiParity(inputs) {
     if (op.security.length === 0) {
       assert.equal(call.tokenExpr, "null", `android ${call.method} ${call.path} is public and must pass null token`);
     } else {
-      assert.notEqual(call.tokenExpr, "null", `android ${call.method} ${call.path} requires bearerAuth token`);
+      assert.ok(
+        call.tokenExpr !== "null" && call.tokenExpr !== '""',
+        `android ${call.method} ${call.path} requires bearerAuth token`
+      );
     }
+  }
+  for (const key of [...requiredSharedNativeAuthEndpoints, ...requiredWebAuthnNativeAuthEndpoints]) {
+    assert.ok(
+      androidCalls.some((c) => `${c.method} ${c.path}` === key),
+      `android auth client missing ${key}`
+    );
   }
 
   const linuxCalls = extractLinuxAuthCalls(inputs.linuxAuth);
@@ -1417,10 +1945,16 @@ export function verifyOpenApiParity(inputs) {
       assert.equal(call.tokenExpr, "None", `linux ${call.method} ${call.path} is public and must pass None token`);
     } else {
       assert.ok(
-        call.tokenExpr.startsWith("Some("),
+        call.tokenExpr.startsWith("Some(") && !call.tokenExpr.includes('""'),
         `linux ${call.method} ${call.path} requires bearerAuth token`
       );
     }
+  }
+  for (const key of requiredSharedNativeAuthEndpoints) {
+    assert.ok(
+      linuxCalls.some((c) => `${c.method} ${c.path}` === key),
+      `linux auth client missing ${key}`
+    );
   }
 
   const windowsCalls = extractWindowsSendJsonCalls(inputs.windowsAuthClient);
@@ -1431,21 +1965,80 @@ export function verifyOpenApiParity(inputs) {
     if (op.security.length === 0) {
       assert.equal(call.tokenExpr, "null", `windows ${call.method} ${call.path} is public and must pass null token`);
     } else {
-      assert.notEqual(call.tokenExpr, "null", `windows ${call.method} ${call.path} requires bearerAuth token`);
+      assert.ok(
+        call.tokenExpr !== "null" && call.tokenExpr !== '""' && call.tokenExpr !== "string.Empty",
+        `windows ${call.method} ${call.path} requires bearerAuth token`
+      );
     }
+  }
+  for (const key of [...requiredSharedNativeAuthEndpoints, ...requiredWebAuthnNativeAuthEndpoints]) {
+    assert.ok(
+      windowsCalls.some((c) => `${c.method} ${c.path}` === key),
+      `windows auth client missing ${key}`
+    );
+  }
+
+  const requiredMultipartBlobEndpoints = [
+    "POST /v1/blobs/presign",
+    "PUT /v1/blobs/upload/{sha256}",
+    "POST /v1/blobs/commit",
+    "POST /v1/blobs/multipart/create",
+    "PUT /v1/blobs/multipart/{uploadId}/part/{partNumber}",
+    "POST /v1/blobs/multipart/{uploadId}/complete",
+    "DELETE /v1/blobs/multipart/{uploadId}",
+  ];
+  const appleUploaderCalls = extractSwiftShareUploaderCalls(inputs.appleShareCoordinator);
+  assertClientEndpointsPresent(
+    appleUploaderCalls,
+    requiredMultipartBlobEndpoints,
+    "apple ShareIngestionCoordinator.swift"
+  );
+  for (const call of appleUploaderCalls) {
+    assertOpenApiOperation(operations, call, "apple ShareIngestionCoordinator.swift");
+  }
+
+  const androidUploaderCalls = extractKotlinShareUploaderCalls(
+    inputs.androidShareCoordinator,
+    inputs.androidEndpointValidator
+  );
+  assertClientEndpointsPresent(
+    androidUploaderCalls,
+    [...requiredMultipartBlobEndpoints, "PUT /v1/blobs/thumb/{sha256}"],
+    "android ShareBlobUploadCoordinator.kt"
+  );
+  for (const call of androidUploaderCalls) {
+    assertOpenApiOperation(operations, call, "android ShareBlobUploadCoordinator.kt");
+  }
+
+  const windowsUploaderCalls = extractWindowsShareUploaderCalls(inputs.windowsShareUploader);
+  assertClientEndpointsPresent(
+    windowsUploaderCalls,
+    [...requiredMultipartBlobEndpoints, "PUT /v1/blobs/thumb/{sha256}"],
+    "windows ShareBackgroundUploader.cs"
+  );
+  for (const call of windowsUploaderCalls) {
+    assertOpenApiOperation(operations, call, "windows ShareBackgroundUploader.cs");
   }
 
   assert.ok(
-    inputs.appleShareCoordinator.includes("v1/blobs/presign") &&
-      inputs.appleShareCoordinator.includes("v1/blobs/upload/") &&
-      inputs.appleShareCoordinator.includes("v1/blobs/commit"),
-    "apple ShareBlobFlushCoordinator must call OpenAPI blob endpoints"
+    inputs.appleBridge.includes("func uploadBlobThumbnail(") &&
+      inputs.appleBridge.includes("func fetchBlobThumbnail("),
+    "apple TypicaWorkspaceBridge must expose uploadBlobThumbnail and fetchBlobThumbnail via FFI"
   );
   assert.ok(
-    inputs.androidShareCoordinator.includes("/v1/blobs/presign") &&
-      inputs.androidShareCoordinator.includes("/v1/blobs/commit") &&
-      inputs.androidEndpointValidator.includes("/v1/blobs/upload/"),
-    "android ShareBlobUploadCoordinator must call OpenAPI blob endpoints"
+    inputs.androidRepository.includes("fun uploadBlobThumbnail(") &&
+      inputs.androidRepository.includes("fun fetchBlobThumbnail("),
+    "android TypicaRepository must expose uploadBlobThumbnail and fetchBlobThumbnail via FFI"
+  );
+  assert.ok(
+    inputs.linuxWorkspace.includes(".upload_blob_thumbnail(") &&
+      inputs.linuxWorkspace.includes(".fetch_blob_thumbnail("),
+    "linux workspace.rs must wire upload_blob_thumbnail and fetch_blob_thumbnail via SyncHttpClient"
+  );
+  assert.ok(
+    inputs.windowsWorkspaceBridge.includes("UploadBlobThumbnail(") &&
+      inputs.windowsWorkspaceBridge.includes("FetchBlobThumbnail("),
+    "windows TypicaWorkspaceBridge must expose UploadBlobThumbnail and FetchBlobThumbnail via FFI"
   );
   assert.ok(
     inputs.coreSyncClient.includes("v1/blobs/presign") &&
@@ -1453,12 +2046,6 @@ export function verifyOpenApiParity(inputs) {
       inputs.coreSyncClient.includes("v1/blobs/{sha256}") &&
       inputs.coreSyncClient.includes("self.same_origin(&target)"),
     "core SyncHttpClient must call OpenAPI blob endpoints and guard Bearer header with same_origin"
-  );
-  assert.ok(
-    inputs.windowsShareUploader.includes("v1/blobs/presign") &&
-      inputs.windowsShareUploader.includes("v1/blobs/upload/") &&
-      inputs.windowsShareUploader.includes("v1/blobs/commit"),
-    "windows ShareBackgroundUploader must call OpenAPI blob endpoints"
   );
 
   const getConfigOp = operations.get("GET /v1/config/{key}");
@@ -1567,6 +2154,7 @@ function loadActualRepoInputs() {
     linuxShareClient: readRepoFile("linux/crates/typica-linux-core/src/shares.rs"),
     linuxWorkspace: readRepoFile("linux/crates/typica-linux-core/src/workspace.rs"),
     linuxVimEditor: readRepoFile("linux/crates/typica-linux-core/src/vim_editor.rs"),
+    linuxEmacsEditor: readRepoFile("linux/crates/typica-linux-core/src/emacs_editor.rs"),
     windowsThemeMetadata: readRepoFile("windows/src/Typica.Core/Theme/ThemeSchemaMetadata.cs"),
     windowsThemeModels: readRepoFile("windows/src/Typica.Core/Theme/ThemeStudioModels.cs"),
     windowsThemeService: readRepoFile("windows/src/Typica.Core/Theme/ThemeStudioService.cs"),
@@ -1915,4 +2503,194 @@ test("parity verifiers fail when intentional mismatches are introduced", () => {
       ),
     });
   }, /GET \/s\/\{slug\} is public and must not send bearerAuth/);
+
+  assert.throws(() => {
+    verifyKeymapParity({
+      ...base,
+      appleEditingCommands: base.appleEditingCommands.replace('case "vim.join_lines":', 'case "vim.undo":'),
+    });
+  }, /vim\.join_lines/);
+
+  assert.throws(() => {
+    verifyKeymapParity({
+      ...base,
+      appleDispatcher: base.appleDispatcher.replace('case "item.revisions":', 'case "item.delete":'),
+    });
+  }, /item\.revisions/);
+
+  assert.throws(() => {
+    verifyKeymapParity({
+      ...base,
+      androidImeEditor: base.androidImeEditor.replace('"emacs.yank_pop" -> {', '"emacs.yank" -> {'),
+    });
+  }, /emacs\.yank_pop/);
+
+  assert.throws(() => {
+    verifyKeymapParity({
+      ...base,
+      androidWorkspaceState: base.androidWorkspaceState.replace('"item.revisions" ->', '"item.delete" ->'),
+    });
+  }, /item\.revisions/);
+
+  assert.throws(() => {
+    verifyKeymapParity({
+      ...base,
+      linuxVimEditor: base.linuxVimEditor.replace("CommandId::VimJoinLines =>", "CommandId::VimUndo =>"),
+    });
+  }, /VimJoinLines/);
+
+  assert.throws(() => {
+    verifyKeymapParity({
+      ...base,
+      linuxEmacsEditor: base.linuxEmacsEditor.replace("CommandId::EmacsYankPop =>", "CommandId::EmacsUndo =>"),
+    });
+  }, /EmacsYankPop/);
+
+  assert.throws(() => {
+    verifyKeymapParity({
+      ...base,
+      linuxWorkspace: base.linuxWorkspace.replace("CommandId::ItemRevisions =>", "CommandId::ItemDelete =>"),
+    });
+  }, /ItemRevisions/);
+
+  assert.throws(() => {
+    verifyKeymapParity({
+      ...base,
+      linuxApp: base.linuxApp.replace("CommandId::VimUndo | CommandId::EmacsUndo | CommandId::EditorUndo =>", "CommandId::VimUndo | CommandId::EmacsUndo =>"),
+    });
+  }, /EditorUndo/);
+
+  assert.throws(() => {
+    verifyKeymapParity({
+      ...base,
+      windowsEditingCommands: base.windowsEditingCommands.replace('case "emacs.yank_pop":', 'case "emacs.yank":'),
+    });
+  }, /emacs\.yank_pop/);
+
+  assert.throws(() => {
+    verifyKeymapParity({
+      ...base,
+      windowsDispatcher: base.windowsDispatcher.replace('case "item.revisions":', 'case "item.delete":'),
+    });
+  }, /item\.revisions/);
+
+  assert.throws(() => {
+    verifyOpenApiParity({
+      ...base,
+      appleAuthClient: base.appleAuthClient.replace('path: "/v1/auth/passkeys",', 'path: "/v1/auth/tokens",'),
+    });
+  }, /apple auth client missing GET \/v1\/auth\/passkeys/);
+
+  assert.throws(() => {
+    verifyOpenApiParity({
+      ...base,
+      androidAuthClient: base.androidAuthClient.replace(
+        'sendJsonObject(endpoint, "/v1/auth/passkeys/$encodedId", "DELETE", token, null)',
+        'sendJsonObject(endpoint, "/v1/auth/passkeys/$encodedId", "DELETE", null, null)'
+      ),
+    });
+  }, /DELETE \/v1\/auth\/passkeys\/\{id\} requires bearerAuth token/);
+
+  assert.throws(() => {
+    verifyOpenApiParity({
+      ...base,
+      linuxAuth: base.linuxAuth.replace(
+        'let url = format!("{base}/v1/auth/passkeys/{id}");\n        self.send_json(Method::DELETE, &url, Some(token), None)',
+        'let url = format!("{base}/v1/auth/passkeys/{id}");\n        self.send_json(Method::DELETE, &url, None, None)'
+      ),
+    });
+  }, /DELETE \/v1\/auth\/passkeys\/\{id\} requires bearerAuth token/);
+
+  assert.throws(() => {
+    verifyOpenApiParity({
+      ...base,
+      windowsAuthClient: base.windowsAuthClient.replace(
+        'HttpMethod.Put,\n            $"{baseUrl}/v1/auth/password",\n            bearerToken,',
+        'HttpMethod.Put,\n            $"{baseUrl}/v1/auth/password",\n            null,'
+      ),
+    });
+  }, /PUT \/v1\/auth\/password requires bearerAuth token/);
+
+  assert.throws(() => {
+    verifyOpenApiParity({
+      ...base,
+      coreCliCommands: base.coreCliCommands.replace(
+        '.put(format!("{base}/v1/auth/password"))',
+        '.post(format!("{base}/v1/auth/password"))'
+      ),
+    });
+  }, /unknown OpenAPI endpoint POST \/v1\/auth\/password/);
+
+  assert.throws(() => {
+    verifyOpenApiParity({
+      ...base,
+      coreCliCommands: base.coreCliCommands.replace(
+        '.get(format!("{base}/v1/auth/passkeys"))',
+        '.get(format!("{base}/v1/auth/tokens"))'
+      ),
+    });
+  }, /core\/crates\/typica-cli\/src\/commands\.rs missing endpoint GET \/v1\/auth\/passkeys/);
+
+  assert.throws(() => {
+    verifyOpenApiParity({
+      ...base,
+      coreSyncClient: base.coreSyncClient.replace(
+        'let mut url = self.multipart_upload_url(trimmed_id, &["part", &part_number.to_string()])?;\n        url.query_pairs_mut().append_pair("sha256", sha256);\n        let resp = self\n            .request_builder(Method::PUT, url, true)',
+        'let mut url = self.multipart_upload_url(trimmed_id, &["part", &part_number.to_string()])?;\n        url.query_pairs_mut().append_pair("sha256", sha256);\n        let resp = self\n            .request_builder(Method::PUT, url, false)'
+      ),
+    });
+  }, /PUT \/v1\/blobs\/multipart\/\{uploadId\}\/part\/\{partNumber\} requires bearerAuth token/);
+
+  assert.throws(() => {
+    verifyOpenApiParity({
+      ...base,
+      coreSyncClient: base.coreSyncClient.replace(
+        'self.endpoint_url(&format!("v1/blobs/{sha256}/thumb"))',
+        'self.endpoint_url(&format!("v1/blobs/{sha256}"))'
+      ),
+    });
+  }, /core\/crates\/typica-sync\/src\/client\.rs missing endpoint GET \/v1\/blobs\/\{sha256\}\/thumb/);
+
+  assert.throws(() => {
+    verifyOpenApiParity({
+      ...base,
+      appleShareCoordinator: base.appleShareCoordinator.replace(
+        'request.setValue("Bearer \\(token)", forHTTPHeaderField: "Authorization")\n        _ = try? await transport.send(request, body: nil)',
+        '_ = try? await transport.send(request, body: nil)'
+      ),
+    });
+  }, /DELETE \/v1\/blobs\/multipart\/\{uploadId\} must send bearerAuth token/);
+
+  assert.throws(() => {
+    verifyOpenApiParity({
+      ...base,
+      androidShareCoordinator: base.androidShareCoordinator.replace(
+        '    private suspend fun uploadThumbnail(\n        activeTransport: ShareBlobUploadTransport,\n        baseUri: URI,\n        token: String,\n        sha256: String,\n        bytes: ByteArray,\n        mimeType: String,\n    ) {\n        val url = "${baseUri.toString().trimEnd(\'/\')}/v1/blobs/thumb/$sha256"\n        val resp = activeTransport.send(\n            method = "PUT",\n            url = url,\n            headers = mapOf(\n                "Authorization" to "Bearer $token",',
+        '    private suspend fun uploadThumbnail(\n        activeTransport: ShareBlobUploadTransport,\n        baseUri: URI,\n        token: String,\n        sha256: String,\n        bytes: ByteArray,\n        mimeType: String,\n    ) {\n        val url = "${baseUri.toString().trimEnd(\'/\')}/v1/blobs/thumb/$sha256"\n        val resp = activeTransport.send(\n            method = "PUT",\n            url = url,\n            headers = mapOf(\n                "X-No-Auth" to "none",'
+      ),
+    });
+  }, /PUT \/v1\/blobs\/thumb\/\{sha256\} must send bearerAuth token/);
+
+  assert.throws(() => {
+    verifyOpenApiParity({
+      ...base,
+      windowsShareUploader: base.windowsShareUploader.replace(
+        "var (thumbStatus, _) = await _transport.SendAsync(\n                    HttpMethod.Put,\n                    thumbUri,\n                    bearerToken,",
+        "var (thumbStatus, _) = await _transport.SendAsync(\n                    HttpMethod.Put,\n                    thumbUri,\n                    string.Empty,"
+      ),
+    });
+  }, /PUT \/v1\/blobs\/thumb\/\{sha256\} must send bearerAuth token/);
+
+  assert.throws(() => {
+    verifyOpenApiParity({
+      ...base,
+      backendRoutes: {
+        ...base.backendRoutes,
+        "backend/src/routes/blobs.ts": base.backendRoutes["backend/src/routes/blobs.ts"].replace(
+          'blobRoutes.get(\n  "/:sha256/thumb",\n  requireAuth(),',
+          'blobRoutes.get(\n  "/:sha256/thumb",'
+        ),
+      },
+    });
+  }, /public backend route GET \/v1\/blobs\/\{sha256\}\/thumb must not require bearerAuth/);
 });
