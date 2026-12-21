@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -493,6 +494,87 @@ test("repository versions and .github/workflows/release.yml satisfy release pack
   assert.deepEqual(workflowResult.errors, []);
 });
 
+test("release metadata and job dependencies route tag pushes and manual flags", (t) => {
+  const yml = fs.readFileSync(path.join(REPO_ROOT, ".github", "workflows", "release.yml"), "utf8");
+  const metadata = yml.match(/id: meta\n[\s\S]*?node --input-type=module -e '\n([\s\S]*?)\n {10}'/)[1];
+  const jobs = Object.fromEntries(Array.from(
+    yml.split("\njobs:\n")[1].matchAll(/^ {2}([\w-]+):\n([\s\S]*?)(?=^ {2}[\w-]+:\n|(?![\s\S]))/gm),
+    ([, name, body]) => [name, body.split("\n    steps:\n")[0]],
+  ));
+  const allPackages = ["package-macos", "package-linux", "package-android", "package-windows"];
+  const fullDryRun = ["prepare", ...allPackages, "verify-bundle"];
+  const fullPublish = [...fullDryRun, "publish-release"];
+  const trial = ["prepare", "package-macos"];
+  const { core } = readRepoVersions(REPO_ROOT);
+  const tag = `v${core}-rc.1`;
+  const push = { EVENT_NAME: "push", REF_TYPE: "tag", REF_NAME: tag, INPUT_PUBLISH: "", INPUT_MACOS_TRIAL: "" };
+  const cases = [
+    { name: "default manual dry run", expected: fullDryRun },
+    { name: "manual publish", env: { INPUT_PUBLISH: "true", INPUT_TAG: core }, expected: fullPublish },
+    { name: "tag push", env: push, expected: fullPublish, tag },
+    { name: "tag push ignores trial flag", env: { ...push, INPUT_MACOS_TRIAL: "true" }, expected: fullPublish, tag },
+    { name: "macOS trial", env: { INPUT_MACOS_TRIAL: "true" }, expected: trial },
+    { name: "macOS trial with a metadata tag", env: { INPUT_MACOS_TRIAL: "true", INPUT_TAG: tag }, expected: trial, tag },
+    { name: "trial and publish", env: { INPUT_MACOS_TRIAL: "true", INPUT_PUBLISH: "true" }, error: /macos_trial.*publish/ },
+    { name: "invalid trial flag", env: { INPUT_MACOS_TRIAL: "yes" }, error: /macos_trial.*boolean/ },
+    { name: "invalid publish flag", env: { INPUT_PUBLISH: "1" }, error: /publish.*boolean/ },
+    { name: "invalid release tag", env: { INPUT_TAG: "v0.1.0\nshould_publish=true" }, error: /invalid release tag/i },
+    { name: "invalid pushed tag", env: { ...push, REF_NAME: "not-a-version" }, error: /invalid release tag/i },
+  ];
+
+  const dir = makeTempDir("typica-release-routing-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const [index, { name, env, expected, tag: expectedTag = `v${core}`, error }] of cases.entries()) {
+    const outputFile = path.join(dir, `${index}.txt`);
+    fs.writeFileSync(outputFile, "");
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", metadata], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        EVENT_NAME: "workflow_dispatch",
+        REF_TYPE: "branch",
+        REF_NAME: "main",
+        INPUT_PUBLISH: "false",
+        INPUT_MACOS_TRIAL: "false",
+        INPUT_TAG: "",
+        GITHUB_OUTPUT: outputFile,
+        ...env,
+      },
+    });
+    const output = fs.readFileSync(outputFile, "utf8");
+    if (error) {
+      assert.equal(result.status, 1, name);
+      assert.match(result.stderr, error, name);
+      assert.equal(output, "", `${name} must fail prepare before emitting job outputs`);
+      continue;
+    }
+
+    assert.equal(result.status, 0, `${name}: ${result.stderr}`);
+    const outputs = Object.fromEntries(output.trim().split("\n").map((line) => line.split("=")));
+    assert.equal(outputs.tag, expectedTag, name);
+    assert.equal(outputs.version, expectedTag.slice(1), name);
+    assert.equal(outputs.prerelease, String(expectedTag.includes("-")), name);
+    assert.equal(outputs.macos_trial, String(expected === trial), name);
+    assert.equal(outputs.should_publish, String(expected === fullPublish), name);
+
+    const ran = [];
+    for (const [job, header] of Object.entries(jobs)) {
+      const needs = header.match(/^    needs: (.+)$/m)?.[1].replace(/^\[|\]$/g, "").split(/,\s*/) ?? [];
+      const condition = header.match(/^    if: (.+)$/m)?.[1];
+      const matches = condition?.split(" && ").every((clause) => {
+        const comparison = clause.match(/^needs\.prepare\.outputs\.(\w+) == '(true|false)'$/);
+        assert.ok(comparison, `unexpected workflow condition for ${job}: ${clause}`);
+        return outputs[comparison[1]] === comparison[2];
+      }) ?? true;
+      if (matches && needs.every((dependency) => ran.includes(dependency))) {
+        ran.push(job);
+      }
+    }
+    assert.deepEqual(ran, expected, name);
+  }
+});
+
 test("verifyReleaseArtifacts rejects unsigned APKs and incomplete v1 signatures, and accepts v1/v3 signed APKs", () => {
   const baseApkEntries = [
     { name: "AndroidManifest.xml", data: Buffer.from("axml"), deflate: true },
@@ -588,7 +670,7 @@ test("verifyReleaseArtifacts rejects SHA256SUMS.txt self-inclusion", () => {
   }
 });
 
-test("validateReleaseWorkflow rejects SHA256SUMS.txt self-inclusion pattern and unsigned APK acceptance", () => {
+test("validateReleaseWorkflow rejects regressions in routing, checksums, and signing", () => {
   const originalYml = fs.readFileSync(path.join(REPO_ROOT, ".github", "workflows", "release.yml"), "utf8");
 
   const dirSelfSum = makeTempDir("typica-wf-selfsum-");
@@ -626,6 +708,34 @@ test("validateReleaseWorkflow rejects SHA256SUMS.txt self-inclusion pattern and 
   }
 
   const mutations = [
+    ...["package-linux", "package-android", "package-windows", "verify-bundle", "publish-release"].map((job) => ({
+      name: `missing ${job} trial guard`,
+      mutate: (yml) => yml.replace(new RegExp(`(\\n  ${job}:\\n[^\\n]*\\n[^\\n]*\\n)    if: [^\\n]*\\n`), "$1"),
+      expectedText: job,
+    })),
+    {
+      name: "verify-bundle ignores an Android packaging failure",
+      mutate: (yml) => yml.replace("package-linux, package-android, package-windows]", "package-linux, package-windows]"),
+      expectedText: "verify-bundle",
+    },
+    {
+      name: "missing trial checksums",
+      mutate: (yml) => yml.replace("            dist/SHA256SUMS.txt\n", ""),
+      expectedText: "trial artifact",
+    },
+    {
+      name: "missing source commit in trial artifact name",
+      mutate: (yml) => yml.replace("typica-macos-trial-${{ github.sha }}", "typica-macos-trial"),
+      expectedText: "source SHA",
+    },
+    {
+      name: "signing secret read by macOS job",
+      mutate: (yml) => yml.replace(
+        "    runs-on: macos-15\n",
+        "    runs-on: macos-15\n    env:\n      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}\n",
+      ),
+      expectedText: "prepare and package-macos",
+    },
     {
       name: "unpinned cargo-ndk",
       mutate: (yml) => yml.replace("cargo install cargo-ndk --version 4.1.2 --locked", "cargo install cargo-ndk --locked"),
