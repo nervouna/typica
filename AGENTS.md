@@ -31,3 +31,38 @@ Codex runs the `orchestrate` skill from [nervouna/agent-workflows](https://githu
 2. Codex reviews automatically. Check `codex-review-state:v1`, existing requests and the reported round before triggering `@codex review` via `gates --request-review`. Fix actionable round-one findings and request round two after push. Never request a third round. Reply to and resolve findings with evidence.
 3. After round two, hold P0/P1 defects or uncertain severity for targeted verification or convert to draft and record a choice in #1. For only P2–P4 nits or false positives, record each disposition with `orch.py review --deviations` and track deferred defects. Merge only after gates and acceptance pass.
 4. Post `orch.py review --pr <N> --sha <head> --verdict accepted` with evidence. Run `orch.py merge --pr <N> --sha <head> --method squash --no-cleanup`, then `orch.py delivery-record`. Immediately remove the worktree and local branch with `orch.py cleanup --branch <N>-<slug>`, verify remote branch removal, run `git fetch origin --prune` and update the milestone tracking issue.
+
+## Mac handoff
+
+### 恢复工作区
+
+干净 Mac 需 Xcode、Swift 6、Rust/Cargo、Python、Node 24 和已认证的 `git`、`gh`。在主 checkout 安装固定 revision `c434342d1acd9c33dead1c36b1072d1459d9c2c8` 的 [orchestrate skill](https://github.com/nervouna/agent-workflows/tree/c434342d1acd9c33dead1c36b1072d1459d9c2c8/skills/orchestrate)，位置为 `.agents/skills/orchestrate/`，然后重启 Codex。不要复制机器专属工具、私有笔记或锁文件。先检查工作区和 GitHub 登录，再安装依赖、构建 FFI、测试和构建：
+
+```sh
+git status -sb
+gh auth status
+gh pr list --repo nervouna/typica
+npm ci --prefix backend
+sh apple/scripts/build-rust-ffi.sh
+swift test --package-path apple
+swift build --package-path apple -c release --product TypicaApp
+node scripts/check-gates.mjs
+```
+
+### 复现 Preview 1 安装失败
+
+用浏览器从 [Preview 1 发布页](https://github.com/nervouna/typica/releases/tag/macos-0.1.0-preview.1) 下载 `typica-apple-macos-arm64.tar.gz`，解压得到 `Typica.app`，复现“应用已损坏”提示。对应提交 `769a3cb`，目标 macOS 14+ arm64，公开包 SHA-256 为 `63bc5e39d04bca88b420165378646915b6b7fd1382773539eea0cd228452801b`。GitHub `macos-15` 构建的自动测试通过（199 项 Swift 测试，含 9 项收集测试）。链接器只对二进制做 ad-hoc 签名。应用包缺少 `Contents/_CodeSignature/CodeResources`，完整的 `.app` 没有签名和公证。先在归档文件旁核对哈希，再在解压的应用旁诊断：
+
+```sh
+shasum -a 256 typica-apple-macos-arm64.tar.gz
+codesign --verify --deep --strict --verbose=2 Typica.app
+syspolicy_check distribution Typica.app
+```
+
+结果是旧包的诊断，不代表唯一原因。不要绕过系统保护或声称修复。更多背景见 [Apple 安装测试说明](https://developer.apple.com/forums/thread/130560)。
+
+### 签名、公证与试用
+
+未来发布时在 Mac 上用本地 Developer ID Application 身份及 Keychain 私钥签最终 `.app`，启用 hardened runtime 和时间戳。用 `notarytool` 的 Keychain profile 提交并确认 accepted，然后 staple、validate、重打包复查。用干净新账户或 Mac 浏览器重新下载并实际启动后才报告成功。凭据不得进入 Git、聊天或 CI。本次交接未签名、公证或发布新版。
+
+维护由单台机器排期，因为本地锁按 checkout 共享。按置顶 [Owner Actions](https://github.com/nervouna/typica/issues/1) 中的真实用户场景试用，先用 File → Collect… 保存网页链接、图片和小文档到带标签的文件夹，再离线重开。#386 取消可能留下缓存，[#388](https://github.com/nervouna/typica/issues/388) 的离线 AI 策略指示偶有间歇问题。其他场景按 #1 排序。优先真实 macOS 反馈，其次 iOS、Android，Windows 与 Linux 桌面最后。
