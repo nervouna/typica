@@ -1,5 +1,9 @@
 import Foundation
 
+#if os(macOS)
+import Security
+#endif
+
 public enum TypicaAppIdentity {
     public static let bundleIdentifier = "io.damao.typica"
     public static let appGroupIdentifier = "group.io.damao.typica"
@@ -8,10 +12,27 @@ public enum TypicaAppIdentity {
         overrideBaseURL: URL? = nil,
         fileManager: FileManager = .default
     ) -> URL {
+        resolveStorageBaseURL(
+            overrideBaseURL: overrideBaseURL,
+            fileManager: fileManager,
+            applicationGroups: currentApplicationGroups
+        )
+    }
+
+    static func resolveStorageBaseURL(
+        overrideBaseURL: URL? = nil,
+        fileManager: FileManager,
+        applicationGroups: () -> [String]?
+    ) -> URL {
         if let overrideBaseURL {
             return overrideBaseURL
         }
-        if let groupURL = fileManager.containerURL(
+        #if os(macOS)
+        let canUseAppGroup = applicationGroups()?.contains(appGroupIdentifier) == true
+        #else
+        let canUseAppGroup = true
+        #endif
+        if canUseAppGroup, let groupURL = fileManager.containerURL(
             forSecurityApplicationGroupIdentifier: appGroupIdentifier
         ) {
             return groupURL
@@ -19,6 +40,21 @@ public enum TypicaAppIdentity {
         let support = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fileManager.temporaryDirectory
         return support.appendingPathComponent("Typica", isDirectory: true)
+    }
+
+    private static func currentApplicationGroups() -> [String]? {
+        #if os(macOS)
+        guard let task = SecTaskCreateFromSelf(nil) else {
+            return nil
+        }
+        return SecTaskCopyValueForEntitlement(
+            task,
+            "com.apple.security.application-groups" as CFString,
+            nil
+        ) as? [String]
+        #else
+        return nil
+        #endif
     }
 }
 
