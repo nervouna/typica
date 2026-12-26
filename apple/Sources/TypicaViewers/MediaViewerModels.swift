@@ -133,55 +133,159 @@ public final class ImageViewerViewModel {
     public private(set) var mimeType: String = "image/png"
     public private(set) var blobSha256: String?
 
-    private var extraFields: [String: Any] = [:]
+    private var fields: [String: Any] = [:]
     private var activeItemId: String?
-    private var activeBlobSha256: String?
+    private(set) var session = UUID()
+
+    #if os(macOS)
+    private(set) var allowsPreview = false
+    private(set) var rawDraft = ""
+    private var originalDraft = ""
+    private(set) var preview: ImagePreview?
+    private(set) var downloadFailed = false
+    private(set) var isLoadingPreview = false
+    #endif
 
     public init() {}
 
+    #if os(macOS)
+    func matches(_ item: WorkspaceItem) -> Bool {
+        item.kind == .image && !item.id.isEmpty && !item.decryptionLocked
+            && allowsPreview == (item.encryptionMode == .none)
+            && activeItemId == item.id && blobSha256 == item.blobSha256 && mimeType == item.mimeType
+    }
+
+    func clear() {
+        activeItemId = nil
+        allowsPreview = false
+        session = UUID()
+        blobSha256 = nil
+        imageData = nil
+        thumbnailData = nil
+        isThumbnailFromLocalCache = false
+        isLoadingThumbnail = false
+        isFetchingFullImage = false
+        fetchError = nil
+        sourceURL = nil
+        rawDraft = ""
+        originalDraft = ""
+        fields = [:]
+        caption = ""
+        altText = ""
+        ocrText = ""
+        resetZoom()
+        preview = nil
+        downloadFailed = false
+        isLoadingPreview = false
+    }
+    #endif
+
     public func load(item: WorkspaceItem, cachedBlobData: Data?, contentOverride: String? = nil) {
-        let sameMediaTarget = (activeItemId == item.id && activeBlobSha256 == item.blobSha256 && item.encryptionMode != .e2eeV1 && !item.decryptionLocked)
-        activeItemId = item.id
-        activeBlobSha256 = item.blobSha256
-        mimeType = item.mimeType
-        blobSha256 = item.blobSha256
-        imageData = cachedBlobData
-        if !sameMediaTarget {
+        #if os(macOS)
+        guard item.kind == .image, !item.id.isEmpty, !item.decryptionLocked else {
+            clear()
+            return
+        }
+        #endif
+        let raw = contentOverride ?? item.contentInline ?? ""
+        let object = SidecarPayloadCodec.decodeObject(from: raw)
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var urlString = (object?["url"] as? String) ?? (object?["blob_url"] as? String)
+        if object == nil && (trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://")) {
+            urlString = trimmed
+        }
+        let url = urlString.flatMap(URL.init(string:))
+        #if os(macOS)
+        if !matches(item) || sourceURL != url {
+            clear()
+        }
+        allowsPreview = item.encryptionMode == .none
+        imageData = allowsPreview ? cachedBlobData : nil
+        rawDraft = raw
+        originalDraft = raw
+        #else
+        if activeItemId != item.id || blobSha256 != item.blobSha256 || item.encryptionMode == .e2eeV1 || item.decryptionLocked {
+            session = UUID()
             thumbnailData = nil
             isThumbnailFromLocalCache = false
             isLoadingThumbnail = false
             isFetchingFullImage = false
             fetchError = nil
         }
-        extraFields = [:]
+        imageData = cachedBlobData
+        #endif
+        activeItemId = item.id
+        mimeType = item.mimeType
+        blobSha256 = item.blobSha256
+        fields = object ?? [:]
+        sourceURL = url
+        if object == nil {
+            if let urlString {
+                fields["url"] = urlString
+            } else if !raw.isEmpty {
+                fields["caption"] = raw
+            }
+        }
+        caption = (fields["caption"] as? String) ?? ""
+        altText = (fields[altKey] as? String) ?? ""
+        ocrText = (fields[ocrKey] as? String) ?? ""
+    }
 
-        let raw = contentOverride ?? item.contentInline ?? ""
-        if let dict = SidecarPayloadCodec.decodeObject(from: raw) {
-            caption = (dict["caption"] as? String) ?? ""
-            altText = (dict["alt"] as? String) ?? (dict["alt_text"] as? String) ?? ""
-            ocrText = (dict["ocr_text"] as? String) ?? (dict["ocr"] as? String) ?? ""
-            if let urlStr = (dict["url"] as? String) ?? (dict["blob_url"] as? String) {
-                sourceURL = URL(string: urlStr)
-            } else {
-                sourceURL = nil
-            }
-            let known: Set<String> = ["caption", "alt", "alt_text", "ocr_text", "ocr", "url", "blob_url"]
-            for (k, v) in dict where !known.contains(k) {
-                extraFields[k] = v
-            }
+    private var altKey: String {
+        stringKey("alt", fallback: "alt_text")
+    }
+
+    private var ocrKey: String {
+        stringKey("ocr_text", fallback: "ocr")
+    }
+
+    private func stringKey(_ primary: String, fallback: String) -> String {
+        if fields[primary] is String {
+            return primary
+        }
+        return fields[fallback] is String ? fallback : primary
+    }
+
+    #if os(macOS)
+    func edit(
+        _ field: ReferenceWritableKeyPath<ImageViewerViewModel, String>,
+        value: String,
+        session: UUID,
+        source: String
+    ) -> String? {
+        guard activeItemId != nil, self.session == session, source == rawDraft, self[keyPath: field] != value else {
+            return nil
+        }
+        self[keyPath: field] = value
+        rawDraft = serializedContentInline()
+        return rawDraft
+    }
+
+    func magnify(by factor: Double) {
+        zoomScale = min(8, max(0.25, zoomScale * factor))
+    }
+
+    func loadPreview(
+        session: UUID,
+        download: Bool = false,
+        using read: () async -> ImagePreview?
+    ) async {
+        guard allowsPreview, self.session == session, !Task.isCancelled else { return }
+        isLoadingPreview = !download
+        isFetchingFullImage = download
+        downloadFailed = false
+        let result = await read()
+        guard self.session == session else { return }
+        isLoadingPreview = false
+        isFetchingFullImage = false
+        guard !Task.isCancelled else { return }
+        if let result {
+            preview = result
         } else {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") {
-                sourceURL = URL(string: trimmed)
-                caption = ""
-            } else {
-                sourceURL = nil
-                caption = raw
-            }
-            altText = ""
-            ocrText = ""
+            downloadFailed = download
         }
     }
+    #endif
 
     public func zoomIn() {
         zoomScale = min(8.0, zoomScale * 1.25)
@@ -196,7 +300,20 @@ public final class ImageViewerViewModel {
     }
 
     public func serializedContentInline() -> String {
-        var payload = extraFields
+        #if os(macOS)
+        var payload = fields
+        var changed = false
+        for (key, value) in [("caption", caption), (altKey, altText), (ocrKey, ocrText)] {
+            let original = (fields[key] as? String) ?? ""
+            if value != original {
+                payload[key] = value
+                changed = true
+            }
+        }
+        return changed ? SidecarPayloadCodec.encodeObject(payload) : originalDraft
+        #else
+        let known: Set<String> = ["caption", "alt", "alt_text", "ocr_text", "ocr", "url", "blob_url"]
+        var payload = fields.filter { !known.contains($0.key) }
         if !caption.isEmpty {
             payload["caption"] = caption
         }
@@ -210,58 +327,52 @@ public final class ImageViewerViewModel {
             payload["url"] = sourceURL.absoluteString
         }
         return SidecarPayloadCodec.encodeObject(payload)
+        #endif
     }
 
     public func loadThumbnail(item: WorkspaceItem, bridge: TypicaWorkspaceBridge?) async {
-        activeItemId = item.id
-        activeBlobSha256 = item.blobSha256
+        #if os(macOS)
+        guard allowsPreview, matches(item) else { return }
+        #else
         guard item.encryptionMode != .e2eeV1, !item.decryptionLocked else {
             thumbnailData = nil
             isThumbnailFromLocalCache = false
             return
         }
-        guard let sha256 = item.blobSha256, !sha256.isEmpty, let bridge else {
-            return
-        }
+        #endif
+        guard let sha256 = item.blobSha256, !sha256.isEmpty, let bridge else { return }
+        let request = session
         isLoadingThumbnail = true
         defer {
-            if activeItemId == item.id && activeBlobSha256 == item.blobSha256 {
+            if session == request {
                 isLoadingThumbnail = false
             }
         }
-        guard let result = try? await bridge.loadBlobThumbnailAsync(sha256: sha256) else {
-            return
-        }
-        guard !Task.isCancelled, activeItemId == item.id, activeBlobSha256 == item.blobSha256 else {
-            return
-        }
+        guard let result = try? await bridge.loadBlobThumbnailAsync(sha256: sha256),
+              !Task.isCancelled, session == request else { return }
         thumbnailData = result.bytes
         isThumbnailFromLocalCache = result.fromCache
     }
 
     public func fetchFullImage(item: WorkspaceItem, bridge: TypicaWorkspaceBridge?, pinned: Bool = false) async {
-        activeItemId = item.id
-        activeBlobSha256 = item.blobSha256
-        guard let sha256 = item.blobSha256, !sha256.isEmpty, let bridge else {
-            return
-        }
+        #if os(macOS)
+        guard allowsPreview, matches(item) else { return }
+        #endif
+        guard let sha256 = item.blobSha256, !sha256.isEmpty, let bridge else { return }
+        let request = session
         isFetchingFullImage = true
         fetchError = nil
         defer {
-            if activeItemId == item.id && activeBlobSha256 == item.blobSha256 {
+            if session == request {
                 isFetchingFullImage = false
             }
         }
         do {
             let data = try await bridge.fetchBlobAsync(sha256: sha256, pinned: pinned)
-            guard !Task.isCancelled, activeItemId == item.id, activeBlobSha256 == item.blobSha256 else {
-                return
-            }
+            guard !Task.isCancelled, session == request else { return }
             imageData = data
         } catch {
-            guard !Task.isCancelled, activeItemId == item.id, activeBlobSha256 == item.blobSha256 else {
-                return
-            }
+            guard !Task.isCancelled, session == request else { return }
             fetchError = error.localizedDescription
         }
     }

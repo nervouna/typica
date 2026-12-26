@@ -7,8 +7,10 @@ public struct ImageViewerView: View {
     let bridge: TypicaWorkspaceBridge?
     let theme: WorkspaceTheme
 
+    #if !os(macOS)
     @State private var viewModel = ImageViewerViewModel()
     @State private var isSyncingFromViewModel: Bool = false
+    #endif
 
     public init(
         item: WorkspaceItem,
@@ -22,6 +24,12 @@ public struct ImageViewerView: View {
         self.theme = theme
     }
 
+    #if os(macOS)
+    public var body: some View {
+        MacImageViewer(item: item, sourceText: $sourceText, bridge: bridge, theme: theme)
+            .id(bridge.map(ObjectIdentifier.init))
+    }
+    #else
     public var body: some View {
         VStack(spacing: 0) {
             toolbarBar
@@ -254,4 +262,5 @@ public struct ImageViewerView: View {
             sourceText = serialized
         }
     }
+    #endif
 }
