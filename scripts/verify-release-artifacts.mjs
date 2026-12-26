@@ -16,6 +16,13 @@ export const ALL_RELEASE_TARGETS = [
   "windows-app",
 ];
 
+const MAC_INFO_PLIST = "Typica.app/Contents/Info.plist";
+const MAC_RESOURCES = [
+  { name: "Typica.app/Contents/Resources/Typica.icns", isValid: isIcns },
+  { name: "Typica.app/Contents/Resources/CoffeeSprig.webp", isValid: isWebp },
+  { name: "Typica.app/Contents/Resources/TypicaMark.svg", isValid: isSvgMark },
+];
+
 const ARTIFACT_RULES = [
   {
     target: "cli-macos",
@@ -33,7 +40,8 @@ const ARTIFACT_RULES = [
     requiredBinaries: ["Typica.app/Contents/MacOS/TypicaApp"],
     requiredFiles: [
       "Typica.app/Contents/MacOS/TypicaApp",
-      "Typica.app/Contents/Info.plist",
+      MAC_INFO_PLIST,
+      ...MAC_RESOURCES.map(({ name }) => name),
       "release-manifest.json",
     ],
   },
@@ -531,6 +539,7 @@ function verifyApplePlist(plistText, expectedVersion, sourceLabel) {
   const shortVer = extractPlistString(plistText, "CFBundleShortVersionString");
   const pkgType = extractPlistString(plistText, "CFBundlePackageType");
   const bundleVer = extractPlistString(plistText, "CFBundleVersion");
+  const icon = extractPlistString(plistText, "CFBundleIconFile");
   if (bundleId !== "io.damao.typica") {
     errors.push(`Info.plist CFBundleIdentifier mismatch in ${sourceLabel}: expected io.damao.typica, got ${bundleId}`);
   }
@@ -547,6 +556,74 @@ function verifyApplePlist(plistText, expectedVersion, sourceLabel) {
   }
   if (bundleVer !== null && bundleVer !== expectedVersion) {
     errors.push(`Info.plist CFBundleVersion mismatch in ${sourceLabel}: expected ${expectedVersion}, got ${bundleVer}`);
+  }
+  if (icon !== "Typica.icns") {
+    errors.push(`Info.plist CFBundleIconFile mismatch in ${sourceLabel}: expected Typica.icns, got ${icon}`);
+  }
+  return errors;
+}
+
+function isIcns(data) {
+  if (data.length < 16 || data.toString("latin1", 0, 4) !== "icns" || data.readUInt32BE(4) !== data.length) {
+    return false;
+  }
+  let offset = 8;
+  let hasImage = false;
+  while (offset + 8 <= data.length) {
+    const kind = data.toString("latin1", offset, offset + 4);
+    const size = data.readUInt32BE(offset + 4);
+    if (size < 8 || offset + size > data.length) {
+      return false;
+    }
+    if (size > 8 && /^ic(?:p[456]|0[4-9]|1[0-4])$/.test(kind)) {
+      hasImage = true;
+    }
+    offset += size;
+  }
+  return offset === data.length && hasImage;
+}
+
+function isWebp(data) {
+  if (
+    data.length < 20 ||
+    data.toString("latin1", 0, 4) !== "RIFF" ||
+    data.toString("latin1", 8, 12) !== "WEBP" ||
+    data.readUInt32LE(4) + 8 !== data.length
+  ) {
+    return false;
+  }
+  let offset = 12;
+  let hasImage = false;
+  while (offset + 8 <= data.length) {
+    const kind = data.toString("latin1", offset, offset + 4);
+    const size = data.readUInt32LE(offset + 4);
+    if ((kind === "VP8 " && size >= 10) || (kind === "VP8L" && size >= 5)) {
+      hasImage = true;
+    }
+    offset += 8 + size + (size % 2);
+  }
+  return offset === data.length && hasImage;
+}
+
+function isSvgMark(data) {
+  const svg = data.toString("utf8").trim();
+  const root = /^<svg\b[^>]*\sxmlns="http:\/\/www\.w3\.org\/2000\/svg"[^>]*>([\s\S]*)<\/svg>$/;
+  const path = /<path\b[^>]*\sd="\s*[Mm]\s*-?\d[^"]*"[^>]*\/>/;
+  const match = svg.match(root);
+  return match !== null && path.test(match[1]);
+}
+
+function verifyAppleBundle(readFile, expectedVersion, sourceLabel) {
+  const errors = [];
+  const plist = readFile(MAC_INFO_PLIST);
+  if (plist) {
+    errors.push(...verifyApplePlist(plist.toString("utf8"), expectedVersion, sourceLabel));
+  }
+  for (const { name, isValid } of MAC_RESOURCES) {
+    const resource = readFile(name);
+    if (resource && !isValid(resource)) {
+      errors.push(`malformed Mac resource ${name} in ${sourceLabel}`);
+    }
   }
   return errors;
 }
@@ -784,9 +861,9 @@ function verifySingleArtifact(
     }
   }
 
-  if (rule.target === "apple-macos" && entries.has("Typica.app/Contents/Info.plist")) {
-    const plistText = entries.get("Typica.app/Contents/Info.plist").readData().toString("utf8");
-    errors.push(...verifyApplePlist(plistText, expectedVersion, fileName));
+  if (rule.target === "apple-macos") {
+    const readFile = (name) => entries.get(name)?.readData();
+    errors.push(...verifyAppleBundle(readFile, expectedVersion, fileName));
   }
 
   let manifest = null;
@@ -910,10 +987,14 @@ function verifyStagingDirectory(
   }
 
   if (rule.target === "apple-macos") {
-    const plistPath = path.join(stageDir, "Typica.app", "Contents", "Info.plist");
-    if (fs.existsSync(plistPath) && fs.statSync(plistPath).isFile()) {
-      errors.push(...verifyApplePlist(fs.readFileSync(plistPath, "utf8"), expectedVersion, stageDir));
-    }
+    const readFile = (name) => {
+      const fullPath = path.join(stageDir, name);
+      if (!fs.statSync(fullPath, { throwIfNoEntry: false })?.isFile()) {
+        return undefined;
+      }
+      return fs.readFileSync(fullPath);
+    };
+    errors.push(...verifyAppleBundle(readFile, expectedVersion, stageDir));
   }
 
   let smoked = false;
