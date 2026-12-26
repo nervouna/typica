@@ -279,6 +279,7 @@ struct MacCollectionSheet: View {
                 .disabled(
                     saveRequested || session.isSaving || session.isReadingFile || picker != nil
                         || !session.isCurrent(store: store, layout: layout)
+                        || (session.source == .link && session.linkHost == nil)
                 )
             }
         }

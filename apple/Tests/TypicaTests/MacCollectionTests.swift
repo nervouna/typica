@@ -81,6 +81,78 @@ final class MacCollectionTests: XCTestCase {
         }
     }
 
+    func testLinkPreviewAndPayloadPreserveInterpretedDestinations() throws {
+        let session = MacCollectionSession(destination: .root)
+        let longPath = String(repeating: "reading/", count: 80)
+        let samples = [
+            ("https://%65xample.org/", "example.org"),
+            ("http://[fe80::1%25en0]/", "[fe80::1%en0]"),
+            ("HTTPS://reader:reading@%65xample.org:8443/\(longPath)a%2Fb?q=%252f%26%3D#section", "example.org"),
+            ("https://xn--bcher-kva.example/%E8%B3%87%E6%96%99?q=%E9%9B%AA", "xn--bcher-kva.example"),
+            ("https://b%C3%BCcher.example/%E8%B3%87%E6%96%99?q=%E9%9B%AA", "bücher.example"),
+        ]
+        for (destination, host) in samples {
+            session.link = " \(destination) "
+            XCTAssertEqual(session.linkHost, host, destination)
+            guard case .url(let url, _, _) = try? session.payloadForSave() else {
+                XCTFail("Expected a link payload for \(destination)")
+                continue
+            }
+            XCTAssertEqual(url.absoluteString, destination)
+        }
+    }
+
+    func testLinkSavePreservesPreviewDestinationInTheWorkspace() async throws {
+        try await withWorkspace { _, _, _, dispatcher in
+            let samples = [
+                ("https://%65xample.org/", "example.org", "https://%65xample.org/"),
+                ("http://[fe80::1%25en0]/", "[fe80::1%en0]", "http://[fe80::1%25en0]/"),
+                (
+                    "https://bücher.example/資料%2F試讀?q=%252F雪",
+                    "bücher.example",
+                    "https://b%C3%BCcher.example/%E8%B3%87%E6%96%99%2F%E8%A9%A6%E8%AE%80?q=%252F%E9%9B%AA"
+                ),
+            ]
+            for (input, host, destination) in samples {
+                let session = try XCTUnwrap(dispatcher.beginCollection())
+                session.link = input
+                XCTAssertEqual(session.linkHost, host)
+                let result = try await dispatcher.saveCollection(session)
+                let content = try XCTUnwrap(result.item.item.contentInline)
+                let link = try JSONDecoder().decode([String: String].self, from: Data(content.utf8))
+                XCTAssertEqual(link["url"], destination)
+            }
+        }
+    }
+
+    func testLinkPreviewAndPayloadRejectInvalidAuthoritiesAndEscapes() {
+        let session = MacCollectionSession(destination: .root)
+        let samples = [
+            "https://a%2Fb.example/",
+            "https://a%5Cb.example/",
+            "https://a%40b.example/",
+            "https://a%3Ab.example/",
+            "https://a%09b.example/",
+            "https://a%00b.example/",
+            "https://a%C2%A0b.example/",
+            "https://a%252Fb.example/",
+            "https://example.org:/",
+            "https://example.org:0/",
+            "https://example.org:65536/",
+            "https://reader@other@actual.example/",
+            "https://example..org/",
+            "http://[not-an-ip]/",
+            "http://[fe80::1%25]/",
+            "http://[fe80::1%25en%2F0]/",
+            "https://bücher.example/資料?q=%2",
+        ]
+        for destination in samples {
+            session.link = destination
+            XCTAssertNil(session.linkHost, destination)
+            XCTAssertThrowsError(try session.payloadForSave(), destination)
+        }
+    }
+
     func testOlderReadCannotReplaceANewerConfirmedFile() async throws {
         try await withWorkspace { base, store, layout, dispatcher in
             let session = try XCTUnwrap(dispatcher.beginCollection())
