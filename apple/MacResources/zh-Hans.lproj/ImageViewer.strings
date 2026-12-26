@@ -1,0 +1,16 @@
+"Preview unavailable" = "无法预览图片";
+"Loading image…" = "正在载入图片…";
+"Download full image" = "下载原图";
+"Download failed" = "下载失败";
+"My Notes" = "我的笔记";
+"Add a note…" = "写下你的想法…";
+"Image text" = "图片文字";
+"Alt text" = "替代文本";
+"Describe this image…" = "描述这张图片…";
+"Recognized text" = "识别的文字";
+"Add extracted text…" = "添加从图片中提取的文字…";
+"Zoom out" = "缩小";
+"Zoom in" = "放大";
+"Scale relative to fit" = "相对于适合窗口时的缩放比例";
+"Fit" = "适应窗口";
+"Fit image to view" = "缩放以显示完整图片";
