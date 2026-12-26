@@ -70,7 +70,10 @@ let package = Package(
         ),
         .target(
             name: "TypicaViewers",
-            dependencies: ["TypicaCore", "TypicaFFI", "TypicaEditor"]
+            dependencies: ["TypicaCore", "TypicaFFI", "TypicaEditor"],
+            linkerSettings: [
+                .linkedFramework("AVKit", .when(platforms: [.macOS])),
+            ]
         ),
         .target(
             name: "TypicaSettings",

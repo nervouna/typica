@@ -424,17 +424,31 @@ public final class MediaPlayerViewModel {
     private var extraFields: [String: Any] = [:]
     private var sourceURLFieldKey: String = "url"
     private var posterURLFieldKey: String?
+    #if os(macOS)
+    private var activeTransferTarget: DocumentPreviewTarget?
+    private var transferGeneration = UUID()
+    #else
     private var activeItemId: String?
     private var activeBlobSha256: String?
+    #endif
 
     public init(kind: ItemKind) {
         self.kind = kind
     }
 
     public func load(item: WorkspaceItem, bridge: TypicaWorkspaceBridge?, contentOverride: String? = nil) {
+        #if os(macOS)
+        let target = DocumentPreviewTarget(item)
+        let sameMediaTarget = activeTransferTarget == target
+        if !sameMediaTarget {
+            invalidateMediaSelection()
+            activeTransferTarget = target
+        }
+        #else
         let sameMediaTarget = (activeItemId == item.id && activeBlobSha256 == item.blobSha256 && item.encryptionMode != .e2eeV1 && !item.decryptionLocked)
         activeItemId = item.id
         activeBlobSha256 = item.blobSha256
+        #endif
         playbackError = nil
         extraFields = [:]
         sourceURL = nil
@@ -496,6 +510,12 @@ public final class MediaPlayerViewModel {
             }
         }
 
+        #if os(macOS)
+        guard target.allowsPreview else {
+            playbackURL = nil
+            return
+        }
+        #endif
         if let sha256 = item.blobSha256,
            let bridge,
            let blobData = try? bridge.getCachedBlob(sha256: sha256) {
@@ -514,8 +534,12 @@ public final class MediaPlayerViewModel {
     }
 
     public func loadPosterThumbnail(item: WorkspaceItem, bridge: TypicaWorkspaceBridge?) async {
+        #if os(macOS)
+        guard let generation = currentTransferGeneration(for: item), !isLoadingPoster else { return }
+        #else
         activeItemId = item.id
         activeBlobSha256 = item.blobSha256
+        #endif
         guard item.encryptionMode != .e2eeV1, !item.decryptionLocked else {
             posterImageData = nil
             isPosterFromLocalCache = false
@@ -526,21 +550,37 @@ public final class MediaPlayerViewModel {
         }
         isLoadingPoster = true
         defer {
+            #if os(macOS)
+            if transferGeneration == generation {
+                isLoadingPoster = false
+            }
+            #else
             if activeItemId == item.id && activeBlobSha256 == item.blobSha256 {
                 isLoadingPoster = false
             }
+            #endif
         }
         guard let result = try? await bridge.loadBlobThumbnailAsync(sha256: sha256) else {
             return
         }
+        #if os(macOS)
+        guard currentTransferGeneration(for: item) == generation else { return }
+        #else
         guard !Task.isCancelled, activeItemId == item.id, activeBlobSha256 == item.blobSha256 else {
             return
         }
+        #endif
         posterImageData = result.bytes
         isPosterFromLocalCache = result.fromCache
     }
 
     public func fetchMediaBlob(item: WorkspaceItem, bridge: TypicaWorkspaceBridge?, pinned: Bool = true) async {
+        #if os(macOS)
+        guard let sha = item.blobSha256, !sha.isEmpty, let bridge else { return }
+        await fetchMediaBlob(item: item) {
+            try await bridge.fetchBlobAsync(sha256: sha, pinned: pinned)
+        }
+        #else
         activeItemId = item.id
         activeBlobSha256 = item.blobSha256
         guard let sha256 = item.blobSha256, !sha256.isEmpty, let bridge else {
@@ -573,7 +613,48 @@ public final class MediaPlayerViewModel {
             }
             playbackError = error.localizedDescription
         }
+        #endif
     }
+
+    #if os(macOS)
+    func invalidateMediaSelection() {
+        activeTransferTarget = nil
+        transferGeneration = UUID()
+        currentTimeSeconds = 0
+        isPlaying = false
+        playbackRate = 1
+        isLoadingPoster = false
+        isFetchingMediaBlob = false
+    }
+
+    private func currentTransferGeneration(for item: WorkspaceItem) -> UUID? {
+        let target = DocumentPreviewTarget(item)
+        guard activeTransferTarget == target, target.allowsPreview, !Task.isCancelled else { return nil }
+        return transferGeneration
+    }
+
+    func fetchMediaBlob(item: WorkspaceItem, fetch: () async throws -> Data) async {
+        guard let generation = currentTransferGeneration(for: item), !isFetchingMediaBlob else { return }
+        isFetchingMediaBlob = true
+        playbackError = nil
+        defer {
+            if transferGeneration == generation {
+                isFetchingMediaBlob = false
+            }
+        }
+        do {
+            let data = try await fetch()
+            guard currentTransferGeneration(for: item) == generation else { return }
+            let ext = BlobTempFileStore.fileExtension(forMimeType: item.mimeType)
+            playbackURL = BlobTempFileStore.writeCachedFile(data: data, itemId: item.id, preferredExtension: ext)
+                ?? sourceURL
+            isUsingLocalCache = playbackURL?.isFileURL == true
+        } catch {
+            guard currentTransferGeneration(for: item) == generation else { return }
+            playbackError = error.localizedDescription
+        }
+    }
+    #endif
 
     public func seek(toSeconds seconds: Double) {
         currentTimeSeconds = max(0, seconds)
@@ -610,7 +691,11 @@ public final class MediaPlayerViewModel {
     }
 
     public static func formatTimestamp(_ seconds: Double) -> String {
+        #if os(macOS)
+        let total = Int(exactly: max(0, seconds.rounded(.down))) ?? 0
+        #else
         let total = max(0, Int(seconds.rounded(.down)))
+        #endif
         let hrs = total / 3600
         let mins = (total % 3600) / 60
         let secs = total % 60

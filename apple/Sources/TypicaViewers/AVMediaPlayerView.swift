@@ -8,10 +8,13 @@ public struct AVMediaPlayerView: View {
     let bridge: TypicaWorkspaceBridge?
     let theme: WorkspaceTheme
 
+    #if !os(macOS)
     @State private var viewModel: MediaPlayerViewModel
     @State private var player: AVPlayer?
     @State private var timeObserverToken: Any?
     @State private var draftSyncCoordinator = ViewerDraftSyncCoordinator()
+
+    #endif
 
     public init(
         item: WorkspaceItem,
@@ -23,10 +26,21 @@ public struct AVMediaPlayerView: View {
         self._sourceText = sourceText
         self.bridge = bridge
         self.theme = theme
+        #if !os(macOS)
         self._viewModel = State(initialValue: MediaPlayerViewModel(kind: item.kind))
+        #endif
     }
 
     public var body: some View {
+        #if os(macOS)
+        MacAVMediaPlayer(item: item, sourceText: $sourceText, bridge: bridge, theme: theme)
+        #else
+        legacyBody
+        #endif
+    }
+
+    #if !os(macOS)
+    private var legacyBody: some View {
         VStack(spacing: 0) {
             toolbarBar
             Divider()
@@ -343,4 +357,5 @@ public struct AVMediaPlayerView: View {
         let serialized = viewModel.serializedContentInline()
         draftSyncCoordinator.pushModelDraft(serialized, into: &sourceText)
     }
+    #endif
 }

@@ -16,7 +16,16 @@ public struct FileViewerView: View {
 
     @State private var viewModel = FileViewerViewModel()
     @State private var useQuickLook: Bool = false
+    #if os(macOS)
+    @State private var draft = DocumentDraftSession()
+    @State private var isVisible = false
+    @State private var showsNotes = true
+    @State private var download: UUID?
+    @State private var downloadFailed = false
+    @State private var thumbnail: Data?
+    #else
     @State private var draftSyncCoordinator = ViewerDraftSyncCoordinator()
+    #endif
 
     public init(
         item: WorkspaceItem,
@@ -31,6 +40,9 @@ public struct FileViewerView: View {
     }
 
     public var body: some View {
+        #if os(macOS)
+        macBody
+        #else
         VStack(spacing: 0) {
             toolbarBar
             Divider()
@@ -55,8 +67,159 @@ public struct FileViewerView: View {
             }
             loadItem()
         }
+        #endif
     }
 
+    #if os(macOS)
+    private var macBody: some View {
+        Group {
+            if item.decryptionLocked {
+                Label(documentText("Preview unavailable"), systemImage: "lock")
+                    .foregroundStyle(Color(viewerHex: theme.tokens.fgSecondary))
+            } else if draft.matches(item: item, source: sourceText), let token = draft.token {
+                VStack(spacing: 12) {
+                    macToolbar
+                    DocumentReadingLayout(showsInspector: showsNotes) {
+                        previewPane
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color(viewerHex: theme.tokens.bgSecondary))
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                        if showsNotes {
+                            macNotes(token: token)
+                        }
+                    }
+                }
+                .padding(.bottom, 6)
+                .task(id: token) {
+                    await loadThumbnail(token: token)
+                }
+                .task(id: download) {
+                    guard download == token else { return }
+                    await downloadFile(token: token)
+                }
+            } else {
+                ProgressView().controlSize(.small)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .foregroundStyle(Color(viewerHex: theme.tokens.fgPrimary))
+        .tint(Color(viewerHex: theme.tokens.accent))
+        .background(Color(viewerHex: theme.tokens.bgPrimary))
+        .onAppear {
+            isVisible = true
+            synchronizeFile()
+        }
+        .onChange(of: item) { _, _ in synchronizeFile() }
+        .onChange(of: sourceText) { _, _ in synchronizeFile() }
+        .onDisappear {
+            isVisible = false
+            draft.clear()
+            download = nil
+        }
+    }
+
+    private var macToolbar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "doc")
+                .foregroundStyle(Color(viewerHex: theme.tokens.accent))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(viewModel.filename.isEmpty ? documentText("File") : viewModel.filename)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                HStack(spacing: 8) {
+                    let fileExtension = BlobTempFileStore.fileExtension(
+                        forMimeType: viewModel.mimeType, filename: viewModel.filename
+                    )
+                    if fileExtension.lowercased() != "bin" {
+                        Text(fileExtension.uppercased())
+                    }
+                    if viewModel.byteSize > 0 {
+                        Text(ByteCountFormatter.string(fromByteCount: Int64(viewModel.byteSize), countStyle: .file))
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(Color(viewerHex: theme.tokens.fgSecondary))
+            }
+            Spacer(minLength: 4)
+            if viewModel.localFileURL != nil && viewModel.previewKind != .binary {
+                Toggle(isOn: $useQuickLook) {
+                    Label(documentText("Quick Look"), systemImage: "eye")
+                }
+                .toggleStyle(.button)
+                .labelStyle(.iconOnly)
+                .help(documentText("Quick Look"))
+            }
+            DocumentInspectorButton(isPresented: $showsNotes)
+                .buttonStyle(.bordered)
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 3)
+    }
+
+    private func macNotes(token: UUID) -> some View {
+        let title = documentText("My Notes")
+        let notes = Binding(
+            get: { draft.token == token ? viewModel.notesText : "" },
+            set: { value in
+                guard let edited = draft.edit(token: token, source: sourceText, update: {
+                    guard viewModel.notesText != value else { return nil }
+                    viewModel.notesText = value
+                    return viewModel.serializedContentInline()
+                }) else { return }
+                sourceText = edited
+                synchronizeFile()
+            }
+        )
+        return VStack(alignment: .leading, spacing: 8) {
+            Label(title, systemImage: "pencil.tip")
+                .font(.headline)
+            DocumentNoteEditor(title: title, prompt: documentText("Add a note…"), text: notes, theme: theme)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Color(viewerHex: theme.tokens.bgSecondary), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func synchronizeFile() {
+        guard isVisible, !draft.matches(item: item, source: sourceText) else { return }
+        let target = DocumentPreviewTarget(item)
+        if draft.target != target {
+            useQuickLook = false
+            thumbnail = nil
+        }
+        draft.load(item: item, source: sourceText)
+        download = nil
+        downloadFailed = false
+        let data: Data?
+        if target.allowsPreview, let sha = target.blob, let bridge {
+            data = try? bridge.getCachedBlob(sha256: sha)
+        } else {
+            data = nil
+        }
+        viewModel.load(item: item, cachedBlobData: data, contentOverride: sourceText)
+    }
+
+    private func loadThumbnail(token: UUID) async {
+        guard draft.token == token, draft.target?.allowsThumbnail == true, viewModel.fileData == nil,
+              let sha = item.blobSha256, let bridge, !Task.isCancelled else { return }
+        let result = try? await bridge.loadBlobThumbnailAsync(sha256: sha)
+        guard draft.token == token, !Task.isCancelled, viewModel.fileData == nil else { return }
+        thumbnail = result?.bytes
+    }
+
+    private func downloadFile(token: UUID) async {
+        guard draft.token == token, draft.target?.allowsPreview == true,
+              let sha = item.blobSha256, let bridge, !Task.isCancelled else { return }
+        let data = try? await bridge.fetchBlobAsync(sha256: sha)
+        guard draft.token == token, !Task.isCancelled, let source = draft.source else { return }
+        download = nil
+        downloadFailed = data == nil
+        if let data {
+            viewModel.load(item: item, cachedBlobData: data, contentOverride: source)
+        }
+    }
+    #else
     private var toolbarBar: some View {
         HStack(spacing: 10) {
             Label(viewModel.filename.isEmpty ? "File" : viewModel.filename, systemImage: "doc")
@@ -83,6 +246,8 @@ public struct FileViewerView: View {
         .padding(.vertical, 8)
         .background(Color(viewerHex: theme.tokens.bgSecondary))
     }
+
+    #endif
 
     @ViewBuilder
     private var previewPane: some View {
@@ -171,6 +336,7 @@ public struct FileViewerView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    #if !os(macOS)
     private var notesInspectorPane: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("File Notes")
@@ -191,14 +357,55 @@ public struct FileViewerView: View {
         .background(Color(viewerHex: theme.tokens.bgElevated))
     }
 
+    #endif
+
     private var missingBlobView: some View {
+        #if os(macOS)
+        let token = draft.token
+        return ScrollView {
+            VStack(spacing: 10) {
+                if let thumbnail, let image = PlatformImageDecoder.image(from: thumbnail) {
+                    image
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxHeight: 180)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+                Label(documentText("Preview unavailable"), systemImage: "doc.questionmark")
+                    .font(.headline)
+                if draft.target?.allowsPreview == true, item.blobSha256 != nil, bridge != nil {
+                    Button(documentText("Download file"), systemImage: "arrow.down.circle") {
+                        guard let token, token == draft.token else { return }
+                        downloadFailed = false
+                        download = token
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(download != nil)
+
+                    if download != nil {
+                        ProgressView().controlSize(.small)
+                    } else if downloadFailed {
+                        Text(documentText("Download failed"))
+                            .font(.caption)
+                            .foregroundStyle(Color(viewerHex: theme.tokens.error))
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(16)
+        }
+        .defaultScrollAnchor(.center)
+        .scrollBounceBehavior(.basedOnSize)
+        #else
         ContentUnavailableView(
             "File Blob Not Cached",
             systemImage: "doc.questionmark",
             description: Text("Sync or download the file blob to preview it locally.")
         )
+        #endif
     }
 
+    #if !os(macOS)
     private func loadItem() {
         draftSyncCoordinator.reset()
         let cachedData: Data?
@@ -215,6 +422,7 @@ public struct FileViewerView: View {
         let serialized = viewModel.serializedContentInline()
         draftSyncCoordinator.pushModelDraft(serialized, into: &sourceText)
     }
+    #endif
 }
 
 @MainActor
@@ -225,11 +433,9 @@ final class PdfDocumentCoordinator {
         loadedData != data
     }
 
-    func updateDocument(in pdfView: PDFView, data: Data) {
-        guard shouldReload(for: data) else {
-            return
-        }
-        pdfView.document = PDFDocument(data: data)
+    func updateDocument(in pdfView: PDFView, data: Data?) {
+        guard loadedData != data else { return }
+        pdfView.document = data.flatMap(PDFDocument.init(data:))
         loadedData = data
     }
 }
@@ -254,6 +460,11 @@ private struct PdfDocumentRepresentable: NSViewRepresentable {
     func updateNSView(_ nsView: PDFView, context: Context) {
         context.coordinator.updateDocument(in: nsView, data: data)
     }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: PDFView, context: Context) -> CGSize? {
+        guard let width = proposal.width, let height = proposal.height else { return nil }
+        return CGSize(width: width, height: height)
+    }
 }
 
 #if canImport(QuickLookUI)
@@ -262,13 +473,24 @@ private struct QuickLookEmbeddedView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> QLPreviewView {
         let preview = QLPreviewView(frame: .zero, style: .normal) ?? QLPreviewView()
-        preview.autostarts = true
+        preview.autostarts = false
         preview.previewItem = fileURL as NSURL
         return preview
     }
 
     func updateNSView(_ nsView: QLPreviewView, context: Context) {
-        nsView.previewItem = fileURL as NSURL
+        if nsView.previewItem as? URL != fileURL {
+            nsView.previewItem = fileURL as NSURL
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: QLPreviewView, context: Context) -> CGSize? {
+        guard let width = proposal.width, let height = proposal.height else { return nil }
+        return CGSize(width: width, height: height)
+    }
+
+    static func dismantleNSView(_ view: QLPreviewView, coordinator: ()) {
+        view.previewItem = nil
     }
 }
 #else
