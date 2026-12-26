@@ -1,9 +1,23 @@
 #if os(macOS)
 import CryptoKit
 import ImageIO
+import SwiftUI
 import XCTest
 import TypicaCore
 @testable import TypicaViewers
+
+private struct PreviewObserver: ViewModifier {
+    let model: ImageViewerViewModel
+    let ready: () -> Void
+
+    func body(content: Content) -> some View {
+        content.onChange(of: model.preview?.size, initial: true) { _, size in
+            if size != nil {
+                ready()
+            }
+        }
+    }
+}
 
 @MainActor
 final class MacImageViewerTests: XCTestCase {
@@ -24,6 +38,64 @@ final class MacImageViewerTests: XCTestCase {
         CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()), nil)
         XCTAssertTrue(CGImageDestinationFinalize(destination))
         return data as Data
+    }
+
+    func testColdStartRecoversClearedPreviewWithoutReselection() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let database = directory.appendingPathComponent("workspace.db")
+        let blobs = directory.appendingPathComponent("blobs")
+        let raw = #"{"caption":"Restored","extra":5}"#
+        do {
+            let bridge = try TypicaWorkspaceBridge(databaseURL: database, blobsDirectoryURL: blobs)
+            let sha = try bridge.registerLocalBlob(mimeType: "image/png", bytes: png())
+            let detail = try bridge.createItem(
+                WorkspaceItemCreate(kind: .image, title: "Restored photo", contentInline: raw),
+                blobSha256: sha,
+                mimeType: "image/png"
+            )
+            try bridge.setLastOpenItemId(detail.item.id)
+        }
+        let cold = try TypicaWorkspaceBridge.openAndColdStart(databaseURL: database, blobsDirectoryURL: blobs)
+        let item = try XCTUnwrap(cold.timing.snapshot.lastOpenItem?.item)
+        let model = ImageViewerViewModel()
+        let ready = expectation(description: "Cached image rendered after session reset")
+        let draft = Binding<String>(get: { item.contentInline ?? "" }, set: { _ in XCTFail("Unexpected edit") })
+        let viewer = MacImageViewer(
+            item: item, sourceText: draft, bridge: cold.bridge, theme: .fallbackLight, model: model
+        )
+        var firstSession: UUID?
+        let observer = PreviewObserver(model: model) {
+            if firstSession == nil {
+                firstSession = model.session
+                model.clear()
+            } else {
+                ready.fulfill()
+            }
+        }
+        let hosting = NSHostingView(rootView: viewer.modifier(observer))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 700, height: 480),
+            styleMask: .borderless, backing: .buffered, defer: true
+        )
+        window.contentView = hosting
+        hosting.layoutSubtreeIfNeeded()
+        wait(for: [ready], timeout: 3)
+        XCTAssertTrue(model.matches(item))
+        XCTAssertEqual(model.rawDraft, raw)
+        XCTAssertEqual(model.preview?.size, CGSize(width: 16, height: 9))
+        XCTAssertNotNil(firstSession)
+        XCTAssertNotEqual(model.session, firstSession)
+        let detached = expectation(description: "Viewer disappeared")
+        withObservationTracking {
+            _ = model.session
+        } onChange: {
+            detached.fulfill()
+        }
+        window.contentView = nil
+        wait(for: [detached], timeout: 3)
+        XCTAssertFalse(model.matches(item))
+        XCTAssertNil(model.preview)
     }
 
     func testFitAndScrollExtentsAcrossReadingSizes() {

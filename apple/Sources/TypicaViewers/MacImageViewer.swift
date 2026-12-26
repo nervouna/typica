@@ -12,7 +12,7 @@ struct MacImageViewer: View {
     let bridge: TypicaWorkspaceBridge?
     let theme: WorkspaceTheme
 
-    @State private var model = ImageViewerViewModel()
+    @State var model = ImageViewerViewModel()
     @GestureState private var magnification = 1.0
     @State private var download: UUID?
 
@@ -21,8 +21,8 @@ struct MacImageViewer: View {
     }
 
     var body: some View {
-        Group {
-            if item.decryptionLocked || item.id.isEmpty {
+        ZStack {
+            if item.decryptionLocked || item.id.isEmpty || item.kind != .image {
                 Label(imageText("Preview unavailable"), systemImage: "lock")
             } else if model.matches(item), model.rawDraft == sourceText {
                 let session = model.session
@@ -49,13 +49,14 @@ struct MacImageViewer: View {
                 }
             } else {
                 ProgressView()
+                    .onAppear { synchronize() }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .foregroundStyle(Color(viewerHex: theme.tokens.fgPrimary))
         .tint(Color(viewerHex: theme.tokens.accent))
         .background(Color(viewerHex: theme.tokens.bgPrimary))
-        .onChange(of: item, initial: true) { _, _ in synchronize() }
+        .onChange(of: item) { _, _ in synchronize() }
         .onChange(of: sourceText) { _, _ in synchronize() }
         .onDisappear { model.clear() }
     }
