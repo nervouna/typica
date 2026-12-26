@@ -232,7 +232,8 @@ final class MacCollectionTests: XCTestCase {
             let ingestion = try ShareIngestionCoordinator(bridge: store.bridge, containerBaseURL: base)
             let shared = try ingestion.ingest(.file(data: bytes, filename: "shared.txt", mimeType: "text/plain", notes: nil))
             let sharedContent = try XCTUnwrap(shared.item.item.contentInline)
-            XCTAssertEqual(Data(sharedContent.utf8), Data(bytes.dropFirst(3)))
+            let expectedSharedContent = try XCTUnwrap(String(data: bytes, encoding: .utf8))
+            XCTAssertEqual(Data(sharedContent.utf8), Data(expectedSharedContent.utf8))
         }
     }
 
