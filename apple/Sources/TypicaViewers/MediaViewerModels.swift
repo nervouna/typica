@@ -227,8 +227,23 @@ public final class ImageViewerViewModel {
             }
         }
         caption = (fields["caption"] as? String) ?? ""
-        altText = (fields["alt"] as? String) ?? (fields["alt_text"] as? String) ?? ""
-        ocrText = (fields["ocr_text"] as? String) ?? (fields["ocr"] as? String) ?? ""
+        altText = (fields[altKey] as? String) ?? ""
+        ocrText = (fields[ocrKey] as? String) ?? ""
+    }
+
+    private var altKey: String {
+        stringKey("alt", fallback: "alt_text")
+    }
+
+    private var ocrKey: String {
+        stringKey("ocr_text", fallback: "ocr")
+    }
+
+    private func stringKey(_ primary: String, fallback: String) -> String {
+        if fields[primary] is String {
+            return primary
+        }
+        return fields[fallback] is String ? fallback : primary
     }
 
     #if os(macOS)
@@ -286,8 +301,6 @@ public final class ImageViewerViewModel {
 
     public func serializedContentInline() -> String {
         #if os(macOS)
-        let altKey = fields["alt"] == nil && fields["alt_text"] != nil ? "alt_text" : "alt"
-        let ocrKey = fields["ocr_text"] == nil && fields["ocr"] != nil ? "ocr" : "ocr_text"
         var payload = fields
         var changed = false
         for (key, value) in [("caption", caption), (altKey, altText), (ocrKey, ocrText)] {

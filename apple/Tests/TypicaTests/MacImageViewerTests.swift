@@ -101,6 +101,50 @@ final class MacImageViewerTests: XCTestCase {
         }
     }
 
+    func testLegacyImageTextClearsWithoutRewritingNonStringPrimaryFields() throws {
+        let model = ImageViewerViewModel()
+        let raw = #"{"alt":null,"alt_text":"Sky","ocr_text":null,"ocr":"Blue","extra":5}"#
+        model.load(item: photo("a"), cachedBlobData: nil, contentOverride: raw)
+        XCTAssertEqual(model.altText, "Sky")
+        XCTAssertEqual(model.ocrText, "Blue")
+        XCTAssertEqual(model.serializedContentInline(), raw)
+        let session = model.session
+        let note = try XCTUnwrap(model.edit(\.caption, value: "Day", session: session, source: raw))
+        let changed = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(note.utf8)) as? [String: Any])
+        XCTAssertTrue(changed["alt"] is NSNull)
+        XCTAssertTrue(changed["ocr_text"] is NSNull)
+        XCTAssertEqual(changed["alt_text"] as? String, "Sky")
+        XCTAssertEqual(changed["ocr"] as? String, "Blue")
+        let alt = try XCTUnwrap(model.edit(\.altText, value: "", session: session, source: note))
+        let cleared = try XCTUnwrap(model.edit(\.ocrText, value: "", session: session, source: alt))
+        let result = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(cleared.utf8)) as? [String: Any])
+        XCTAssertTrue(result["alt"] is NSNull)
+        XCTAssertTrue(result["ocr_text"] is NSNull)
+        XCTAssertEqual(result["alt_text"] as? String, "")
+        XCTAssertEqual(result["ocr"] as? String, "")
+        XCTAssertEqual(result["extra"] as? Int, 5)
+        model.load(item: photo("a"), cachedBlobData: nil, contentOverride: cleared)
+        XCTAssertEqual(model.altText, "")
+        XCTAssertEqual(model.ocrText, "")
+        XCTAssertEqual(model.caption, "Day")
+    }
+
+    func testImageTextPrefersEmptyPrimaryStringAndSkipsNonStringPrimary() throws {
+        let model = ImageViewerViewModel()
+        let raw = #"{"alt":"","alt_text":"Legacy","ocr_text":42,"ocr":"Blue"}"#
+        model.load(item: photo("a"), cachedBlobData: nil, contentOverride: raw)
+        XCTAssertEqual(model.altText, "")
+        XCTAssertEqual(model.ocrText, "Blue")
+        let session = model.session
+        let alt = try XCTUnwrap(model.edit(\.altText, value: "Sky", session: session, source: raw))
+        let text = try XCTUnwrap(model.edit(\.ocrText, value: "Red", session: session, source: alt))
+        let result = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+        XCTAssertEqual(result["alt"] as? String, "Sky")
+        XCTAssertEqual(result["alt_text"] as? String, "Legacy")
+        XCTAssertEqual(result["ocr_text"] as? Int, 42)
+        XCTAssertEqual(result["ocr"] as? String, "Red")
+    }
+
     func testFailedFullDownloadPreservesThumbnail() async throws {
         let model = ImageViewerViewModel()
         let bytes = try png()
