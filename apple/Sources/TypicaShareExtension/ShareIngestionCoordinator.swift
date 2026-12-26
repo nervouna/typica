@@ -110,7 +110,8 @@ public final class ShareIngestionCoordinator: @unchecked Sendable {
 
     public func prepareIngestion(
         _ payload: ShareIngestionPayload,
-        titleOverride: String?
+        titleOverride: String?,
+        preserveInlineUTF8BOM: Bool = false
     ) throws -> PreparedIngestion {
         try Task.checkCancellation()
         let itemId = UUID().uuidString.lowercased()
@@ -217,7 +218,7 @@ public final class ShareIngestionCoordinator: @unchecked Sendable {
                let textBody = String(data: data, encoding: .utf8) {
                 kind = classified
                 stagedBlob = nil
-                contentInline = textBody
+                contentInline = preserveInlineUTF8BOM ? String(decoding: data, as: UTF8.self) : textBody
             } else {
                 kind = .file
                 let descriptor = try stageBlob(
