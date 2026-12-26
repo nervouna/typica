@@ -127,6 +127,7 @@ jobs:
           </dict>
           </plist>
           EOF
+          sh apple/scripts/install-mac-resources.sh stage/apple/Typica.app
           node -e '
             const fs = require("node:fs");
             fs.writeFileSync("stage/apple/release-manifest.json", JSON.stringify({
@@ -137,6 +138,7 @@ jobs:
               binaries: ["Typica.app/Contents/MacOS/TypicaApp"]
             }, null, 2));
           ' "$ARCH"
+          node scripts/verify-release-artifacts.mjs --stage-dir stage/apple --version "$VERSION" --targets apple-macos
           tar -czf "dist/typica-apple-macos-${ARCH}.tar.gz" -C stage/apple Typica.app release-manifest.json
 
           (cd dist && shasum -a 256 typica-*.tar.gz > ../SHA256SUMS.txt && mv ../SHA256SUMS.txt SHA256SUMS.txt)
