@@ -1,4 +1,5 @@
 #if os(macOS)
+import Darwin
 import Foundation
 import Observation
 import TypicaCore
@@ -55,7 +56,7 @@ public final class MacCollectionSession: Identifiable {
         return nil
     }
 
-    var linkHost: String? { validatedLink?.host(percentEncoded: true) }
+    var linkHost: String? { validatedLink?.host }
 
     var tagNames: [String] {
         tags.split { $0 == "," || $0 == "，" }
@@ -63,16 +64,67 @@ public final class MacCollectionSession: Identifiable {
             .filter { !$0.isEmpty }
     }
 
-    private var validatedLink: URL? {
+    private static let asciiCharacters = CharacterSet(charactersIn: "\u{0}"..."\u{7F}")
+    private static let hostCharacters = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-_"))
+
+    private var validatedLink: (url: URL, host: String)? {
         let trimmed = link.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.contains(where: \.isWhitespace),
-              let url = URL(string: trimmed, encodingInvalidCharacters: false),
-              let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
-              let host = url.host(percentEncoded: true), !host.isEmpty,
-              host.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || ".-_:[]".contains($0)) }) else {
+        guard !trimmed.unicodeScalars.contains(where: {
+                  $0.properties.isWhitespace || $0.properties.generalCategory == .control
+              }),
+              let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: Self.asciiCharacters),
+              let url = URL(string: encoded, encodingInvalidCharacters: false),
+              url.absoluteString == encoded,
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let parsedString = components.string, parsedString == encoded,
+              let hostRange = components.rangeOfHost,
+              let host = Self.validatedHost(parsedString[hostRange]) else {
             return nil
         }
-        return url
+
+        let portSuffix = parsedString[hostRange.upperBound...].prefix { !"/?#".contains($0) }
+        if !portSuffix.isEmpty {
+            guard portSuffix.first == ":", let port = url.port, (1...65535).contains(port) else {
+                return nil
+            }
+        }
+
+        return (url, host)
+    }
+
+    private static func validatedHost(_ encoded: Substring) -> String? {
+        if encoded.first == "[", encoded.last == "]" {
+            return validatedIPLiteral(encoded.dropFirst().dropLast())
+        }
+
+        guard let host = encoded.removingPercentEncoding, !host.isEmpty,
+              host.unicodeScalars.allSatisfy(hostCharacters.contains) else {
+            return nil
+        }
+
+        let name = host.hasSuffix(".") ? host.dropLast() : host[...]
+        let labels = name.split(separator: ".", omittingEmptySubsequences: false)
+        guard !labels.isEmpty, labels.allSatisfy({ !$0.isEmpty }) else { return nil }
+        return host
+    }
+
+    private static func validatedIPLiteral(_ encoded: Substring) -> String? {
+        let parts = encoded.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false)
+        var address = in6_addr()
+        guard let literal = parts.first,
+              literal.withCString({ inet_pton(AF_INET6, $0, &address) }) == 1 else {
+            return nil
+        }
+
+        if parts.count == 1 { return "[\(literal)]" }
+
+        let escapedZone = parts[1]
+        guard escapedZone.hasPrefix("25"), let zone = escapedZone.dropFirst(2).removingPercentEncoding,
+              !zone.isEmpty, zone.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || ".-_~".contains($0)) }) else {
+            return nil
+        }
+        return "[\(literal)%\(zone)]"
     }
 
     init(destination: Destination) {
@@ -171,7 +223,7 @@ public final class MacCollectionSession: Identifiable {
     func payloadForSave() throws -> ShareIngestionPayload {
         switch source {
         case .link:
-            guard let url = validatedLink else {
+            guard let url = validatedLink?.url else {
                 throw WorkspaceError.invalidInput(macCollectionText("Enter a valid HTTP or HTTPS link."))
             }
             return .url(url, title: nil, notes: linkNotes)
