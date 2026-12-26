@@ -202,11 +202,30 @@ function buildApplePlist(version) {
     "  <string>io.damao.typica</string>",
     "  <key>CFBundleExecutable</key>",
     "  <string>TypicaApp</string>",
+    "  <key>CFBundleIconFile</key>",
+    "  <string>Typica.icns</string>",
     "  <key>CFBundleShortVersionString</key>",
     `  <string>${version}</string>`,
     "</dict>",
     "</plist>",
   ].join("\n");
+}
+
+const macResourceNames = ["Typica.icns", "CoffeeSprig.webp", "TypicaMark.svg"];
+
+function macResourceEntries() {
+  return macResourceNames.map((name) => ({
+    name: `Typica.app/Contents/Resources/${name}`,
+    data: fs.readFileSync(path.join(REPO_ROOT, "apple", "MacResources", name)),
+  }));
+}
+
+function writeStageEntries(stageDir, entries) {
+  for (const entry of entries) {
+    const destination = path.join(stageDir, entry.name);
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    fs.writeFileSync(destination, entry.data, { mode: entry.mode });
+  }
 }
 
 function manifestJson(target, version, pkg, arch, binaries) {
@@ -261,6 +280,7 @@ function buildCompleteDistDir(dir, version = "0.1.0", overrides = {}) {
     "typica-apple-macos-arm64.tar.gz": createTarGzBuffer([
       { name: "Typica.app/Contents/MacOS/TypicaApp", data: Buffer.from("macos-app-bin") },
       { name: "Typica.app/Contents/Info.plist", data: buildApplePlist(version) },
+      ...macResourceEntries(),
       {
         name: "release-manifest.json",
         data: manifestJson("apple-macos", version, "Typica", "arm64", [
@@ -464,6 +484,7 @@ test("verifyReleaseArtifacts fails clearly on empty binaries, missing archive en
       "typica-apple-macos-arm64.tar.gz": createTarGzBuffer([
         { name: "Typica.app/Contents/MacOS/TypicaApp", data: Buffer.from("macos-app") },
         { name: "Typica.app/Contents/Info.plist", data: buildApplePlist("9.9.9") },
+        ...macResourceEntries(),
         {
           name: "release-manifest.json",
           data: manifestJson("apple-macos", "0.2.0", "Typica", "arm64", [
@@ -971,6 +992,7 @@ test("verifyReleaseArtifacts rejects non-executable binaries, missing release-ma
       "typica-apple-macos-arm64.tar.gz": createTarGzBuffer([
         { name: "Typica.app/Contents/MacOS/TypicaApp", data: Buffer.from("macos-app-bin"), mode: 0o644 },
         { name: "Typica.app/Contents/Info.plist", data: buildApplePlist("0.1.0") },
+        ...macResourceEntries(),
         {
           name: "release-manifest.json",
           data: manifestJson("apple-macos", "0.1.0", "Typica", "arm64", [
@@ -1028,6 +1050,7 @@ test("verifyReleaseArtifacts rejects non-executable binaries, missing release-ma
       "typica-apple-macos-arm64.tar.gz": createTarGzBuffer([
         { name: "Typica.app/Contents/MacOS/TypicaApp", data: Buffer.from("macos-app-bin"), mode: 0o755 },
         { name: "Typica.app/Contents/Info.plist", data: badPlist },
+        ...macResourceEntries(),
         {
           name: "release-manifest.json",
           data: manifestJson("apple-macos", "0.1.0", "Typica", "arm64", [
@@ -1132,6 +1155,7 @@ test("verifyReleaseArtifacts validates extracted staging directories with live C
     fs.mkdirSync(macOsDir, { recursive: true });
     fs.writeFileSync(path.join(macOsDir, "TypicaApp"), Buffer.from("macos-app-bin"), { mode: 0o755 });
     fs.writeFileSync(path.join(stageApple, "Typica.app", "Contents", "Info.plist"), buildApplePlist("0.1.0"));
+    writeStageEntries(stageApple, macResourceEntries());
     fs.writeFileSync(
       path.join(stageApple, "release-manifest.json"),
       manifestJson("apple-macos", "0.1.0", "Typica", "arm64", ["Typica.app/Contents/MacOS/TypicaApp"]),
@@ -1144,5 +1168,86 @@ test("verifyReleaseArtifacts validates extracted staging directories with live C
     assert.equal(okApple.ok, true, okApple.errors.join("\n"));
   } finally {
     fs.rmSync(stageApple, { recursive: true, force: true });
+  }
+});
+
+test("verifyReleaseArtifacts checks Mac identity resources and icon association in archives and staging", () => {
+  const version = "0.1.0";
+  const plist = buildApplePlist(version);
+  const resources = macResourceEntries();
+  const plistPath = "Typica.app/Contents/Info.plist";
+  const entries = [
+    { name: "Typica.app/Contents/MacOS/TypicaApp", data: "macos-app-bin", mode: 0o755 },
+    { name: plistPath, data: plist },
+    ...resources,
+    {
+      name: "release-manifest.json",
+      data: manifestJson("apple-macos", version, "Typica", "arm64", ["Typica.app/Contents/MacOS/TypicaApp"]),
+    },
+  ];
+  const scenarios = [
+    { entries },
+    {
+      entries: entries.map((entry) => {
+        if (entry.name !== plistPath) {
+          return entry;
+        }
+        return { ...entry, data: plist.replace("Typica.icns", "Another.icns") };
+      }),
+      error: "CFBundleIconFile mismatch",
+    },
+    {
+      entries: entries.map((entry) => {
+        if (entry.name !== plistPath) {
+          return entry;
+        }
+        const data = plist.replace("  <key>CFBundleIconFile</key>\n  <string>Typica.icns</string>\n", "");
+        return { ...entry, data };
+      }),
+      error: "CFBundleIconFile mismatch",
+    },
+  ];
+
+  for (const resource of resources) {
+    scenarios.push({
+      entries: entries.filter((entry) => entry.name !== resource.name),
+      error: resource.name,
+    });
+    scenarios.push({
+      entries: entries.map((entry) => {
+        if (entry !== resource) {
+          return entry;
+        }
+        return { ...entry, data: resource.data.subarray(0, resource.data.length - 8) };
+      }),
+      error: `malformed Mac resource ${resource.name}`,
+    });
+  }
+
+  for (const scenario of scenarios) {
+    const dir = makeTempDir("typica-rel-mac-identity-");
+    try {
+      const stageDir = path.join(dir, "stage");
+      const distDir = path.join(dir, "dist");
+      fs.mkdirSync(distDir);
+      writeStageEntries(stageDir, scenario.entries);
+
+      const fileName = "typica-apple-macos-arm64.tar.gz";
+      fs.writeFileSync(path.join(distDir, fileName), createTarGzBuffer(scenario.entries));
+      writeChecksums(distDir, [fileName]);
+
+      const options = { version, targets: ["apple-macos"], repoRoot: REPO_ROOT };
+      for (const input of [{ dir: distDir }, { stageDir }]) {
+        const result = verifyReleaseArtifacts({ ...options, ...input });
+        if (scenario.error) {
+          assert.equal(result.ok, false);
+          assert.ok(result.errors.some((error) => error.includes(scenario.error)), result.errors.join("\n"));
+        } else {
+          assert.equal(result.ok, true, result.errors.join("\n"));
+        }
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   }
 });
