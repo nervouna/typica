@@ -68,6 +68,7 @@ struct MacAVMediaPlayer: View {
         .foregroundStyle(Color(viewerHex: theme.tokens.fgPrimary))
         .tint(Color(viewerHex: theme.tokens.accent))
         .background(Color(viewerHex: theme.tokens.bgPrimary))
+        .environment(\.colorScheme, theme.appearance == .dark ? .dark : .light)
         .onAppear {
             isVisible = true
             synchronizeMedia()
