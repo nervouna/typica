@@ -49,15 +49,17 @@ final class MacCollectionTests: XCTestCase {
             XCTAssertEqual(session.folderId, folder.id)
             session.link = " https://example.org/reading "
             session.title = " Reading "
-            session.tags = "trial, reading"
+            session.tags = "trial, reading， 灵感,,， "
+            session.linkNotes = "  Read again tomorrow.\n灵感  "
             let result = try await dispatcher.saveCollection(session)
             XCTAssertEqual(result.item.item.kind, .link)
             XCTAssertEqual(result.item.item.title, "Reading")
             XCTAssertEqual(result.item.item.folderId, folder.id)
-            XCTAssertEqual(Set(result.item.tags.map(\.name)), ["trial", "reading"])
+            XCTAssertEqual(Set(result.item.tags.map(\.name)), ["trial", "reading", "灵感"])
             let content = try XCTUnwrap(result.item.item.contentInline)
             let link = try JSONDecoder().decode([String: String].self, from: Data(content.utf8))
             XCTAssertEqual(link["url"], "https://example.org/reading")
+            XCTAssertEqual(link["notes"], session.linkNotes)
             XCTAssertEqual(try store.bridge.getItem(id: note.item.id)?.item.contentInline, "Edited")
             XCTAssertTrue(result.opened)
             XCTAssertEqual(store.syncStatus.outboxPending, try store.bridge.outboxPendingCount())
@@ -67,20 +69,131 @@ final class MacCollectionTests: XCTestCase {
         }
     }
 
+    func testLinkPreviewUsesTheParsedHostAndRejectsInvalidLinks() {
+        let session = MacCollectionSession(destination: .root)
+        session.link = " https://lookalike.example@actual.example:8443/lookalike.example?q=secret "
+        XCTAssertEqual(session.linkHost, "actual.example")
+        for invalid in ["file:///tmp/file", "https://", "https://exa mple.org", "https://example.org/%zz",
+                        "https://example.org%2fother.test"] {
+            session.link = invalid
+            XCTAssertNil(session.linkHost, invalid)
+            XCTAssertThrowsError(try session.payloadForSave(), invalid)
+        }
+    }
+
+    func testOlderReadCannotReplaceANewerConfirmedFile() async throws {
+        try await withWorkspace { base, store, layout, dispatcher in
+            let session = try XCTUnwrap(dispatcher.beginCollection())
+            session.source = .file
+            let older = ShareIngestionPayload.file(data: Data([1]), filename: "old.bin", mimeType: "application/octet-stream", notes: nil)
+            let newer = ShareIngestionPayload.file(data: Data([2]), filename: "new.bin", mimeType: "application/octet-stream", notes: nil)
+            await session.loadFile(base.appendingPathComponent("old.bin"), store: store, layout: layout) { _ in
+                await session.loadFile(base.appendingPathComponent("new.bin"), store: store, layout: layout) { _ in newer }
+                return older
+            }
+            XCTAssertEqual(session.filePayload, newer)
+            let result = try await dispatcher.saveCollection(session)
+            XCTAssertEqual(result.item.item.title, "new.bin")
+        }
+    }
+
+    func testSwitchingSourcesRejectsThePendingReadAndRepeatedSave() async throws {
+        try await withWorkspace { base, store, layout, dispatcher in
+            let session = try XCTUnwrap(dispatcher.beginCollection())
+            session.source = .file
+            session.title = "Draft title"
+            session.tags = "draft"
+            await session.loadFile(base, store: store, layout: layout) { _ in
+                XCTAssertTrue(session.isReadingFile)
+                await self.assertSaveRejected { _ = try await dispatcher.saveCollection(session) }
+                await self.assertSaveRejected { _ = try await dispatcher.saveCollection(session) }
+                session.source = .link
+                session.source = .file
+                return .file(data: Data([1]), filename: "discard.bin", mimeType: "application/octet-stream", notes: nil)
+            }
+            XCTAssertNil(session.filePayload)
+            XCTAssertEqual(session.title, "Draft title")
+            XCTAssertEqual(session.tags, "draft")
+            await assertSaveRejected { _ = try await dispatcher.saveCollection(session) }
+            XCTAssertTrue(store.items.isEmpty)
+        }
+    }
+
+    func testCancelledPickerCannotDeliverAFileOrSaveWhileOpen() async throws {
+        try await withWorkspace { base, store, layout, dispatcher in
+            let session = try XCTUnwrap(dispatcher.beginCollection())
+            session.source = .file
+            let original = ShareIngestionPayload.file(data: Data([1]), filename: "confirmed.bin", mimeType: "application/octet-stream", notes: nil)
+            await session.loadFile(base, store: store, layout: layout) { _ in original }
+            let picker = try XCTUnwrap(session.beginFilePicker(store: store, layout: layout))
+            await assertSaveRejected { _ = try await dispatcher.saveCollection(session) }
+            session.cancelFilePicker(picker)
+            session.finishFilePicker(
+                picker, result: .success([base.appendingPathComponent("unconfirmed.bin")]), store: store, layout: layout
+            )
+            XCTAssertNil(session.fileRead)
+            XCTAssertEqual(session.filePayload, original)
+            let saved = try await dispatcher.saveCollection(session)
+            XCTAssertEqual(saved.item.item.title, "confirmed.bin")
+        }
+    }
+
+    func testCancelledReadCannotInstallItsPayload() async throws {
+        try await withWorkspace { base, store, layout, dispatcher in
+            let session = try XCTUnwrap(dispatcher.beginCollection())
+            session.source = .file
+            var task: Task<Void, Never>?
+            var finish: CheckedContinuation<Void, Never>?
+            await withCheckedContinuation { started in
+                task = Task { @MainActor in
+                    await session.loadFile(base, store: store, layout: layout) { _ in
+                        await withCheckedContinuation { continuation in
+                            finish = continuation
+                            started.resume()
+                        }
+                        return .file(data: Data([1]), filename: "discard.bin", mimeType: "application/octet-stream", notes: nil)
+                    }
+                }
+            }
+            let read = try XCTUnwrap(task)
+            read.cancel()
+            finish?.resume()
+            await read.value
+            XCTAssertFalse(session.isReadingFile)
+            XCTAssertNil(session.filePayload)
+            await assertSaveRejected { _ = try await dispatcher.saveCollection(session) }
+        }
+    }
+
     func testImageAndFileAreReadableFromReopenedWorkspaceAfterSourceRemoval() async throws {
         try await withWorkspace { base, store, layout, dispatcher in
-            let samples: [(String, Data, ItemKind)] = [
+            let longName = String(repeating: "long-name-", count: 20) + "资料.pdf"
+            let samples: [(String, Data, ItemKind, String)] = [
                 ("photo.png", try XCTUnwrap(Data(base64Encoded:
                     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg=="
-                )), .image),
-                ("document.pdf", Data("%PDF-1.4\nSample".utf8), .file),
+                )), .image, "caption"),
+                (longName, Data("%PDF-1.4\nSample".utf8), .file, "notes"),
+                ("audio.mp3", Data([1, 2, 3]), .audio, "notes"),
+                ("clip.mp4", Data([4, 5, 6]), .video, "notes"),
             ]
-            for (filename, bytes, kind) in samples {
+            for (filename, bytes, kind, noteKey) in samples {
                 let source = base.appendingPathComponent(filename)
                 try bytes.write(to: source)
                 let session = try XCTUnwrap(dispatcher.beginCollection())
                 session.source = .file
                 await session.loadFile(source, store: store, layout: layout)
+                let preview = try XCTUnwrap(session.confirmedFile)
+                XCTAssertEqual(preview.filename, filename)
+                XCTAssertEqual(preview.byteSize, bytes.count)
+                XCTAssertTrue(preview.allowsNotes)
+                if kind == .image {
+                    XCTAssertNotNil(preview.thumbnail)
+                }
+                let note = "  A thought\n中文  "
+                session.fileNotes = note
+                session.source = .link
+                session.linkNotes = "Link thought"
+                session.source = .file
                 let result = try await dispatcher.saveCollection(session)
                 XCTAssertEqual(result.item.item.kind, kind)
                 XCTAssertEqual(result.item.item.title, filename)
@@ -90,10 +203,87 @@ final class MacCollectionTests: XCTestCase {
                     blobsDirectoryURL: store.bridge.blobsDirectoryURL
                 )
                 let item = try XCTUnwrap(reopened.getItem(id: result.item.item.id))
+                let content = try XCTUnwrap(item.item.contentInline)
+                let metadata = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any])
+                XCTAssertEqual(metadata[noteKey] as? String, note)
                 let sha = try XCTUnwrap(item.item.blobSha256)
                 XCTAssertEqual(try reopened.getCachedBlob(sha256: sha), bytes)
             }
-            XCTAssertEqual(try ShareIngestionCoordinator.pendingStagedBlobs(containerBaseURL: base).count, 2)
+            XCTAssertEqual(try ShareIngestionCoordinator.pendingStagedBlobs(containerBaseURL: base).count, 4)
+        }
+    }
+
+    func testInlineTextStaysByteFaithfulAndDoesNotOfferNotes() async throws {
+        try await withWorkspace { base, store, layout, dispatcher in
+            let bytes = Data("\u{feff}  中文\r\nCafe\u{0301}\r\n  ".utf8)
+            let source = base.appendingPathComponent("notes.txt")
+            try bytes.write(to: source)
+            let session = try XCTUnwrap(dispatcher.beginCollection())
+            session.source = .file
+            await session.loadFile(source, store: store, layout: layout)
+            XCTAssertEqual(session.confirmedFile?.allowsNotes, false)
+            session.fileNotes = "This thought must stay out of the file."
+            let result = try await dispatcher.saveCollection(session)
+            XCTAssertEqual(result.item.item.kind, .plaintext)
+            XCTAssertNil(result.item.item.blobSha256)
+            let content = try XCTUnwrap(result.item.item.contentInline)
+            XCTAssertEqual(Data(content.utf8), bytes)
+
+            let ingestion = try ShareIngestionCoordinator(bridge: store.bridge, containerBaseURL: base)
+            let shared = try ingestion.ingest(.file(data: bytes, filename: "shared.txt", mimeType: "text/plain", notes: nil))
+            let sharedContent = try XCTUnwrap(shared.item.item.contentInline)
+            let expectedSharedContent = try XCTUnwrap(String(data: bytes, encoding: .utf8))
+            XCTAssertEqual(Data(sharedContent.utf8), Data(expectedSharedContent.utf8))
+        }
+    }
+
+    func testTextFormatsThatRequireAttachmentsKeepNotesAndBytes() async throws {
+        try await withWorkspace { base, store, layout, dispatcher in
+            let samples = [
+                ("invalid.txt", Data([0xff, 0xfe])),
+                ("large.md", Data(repeating: 0x61, count: 256 * 1024 + 1)),
+            ]
+            for (filename, bytes) in samples {
+                let source = base.appendingPathComponent(filename)
+                try bytes.write(to: source)
+                let session = try XCTUnwrap(dispatcher.beginCollection())
+                session.source = .file
+                await session.loadFile(source, store: store, layout: layout)
+                XCTAssertEqual(session.confirmedFile?.allowsNotes, true)
+                session.fileNotes = "File note"
+                let result = try await dispatcher.saveCollection(session)
+                XCTAssertEqual(result.item.item.kind, .file)
+                let content = try XCTUnwrap(result.item.item.contentInline)
+                let metadata = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any])
+                XCTAssertEqual(metadata["notes"] as? String, session.fileNotes)
+                let sha = try XCTUnwrap(result.item.item.blobSha256)
+                XCTAssertEqual(try store.bridge.getCachedBlob(sha256: sha), bytes)
+            }
+        }
+    }
+
+    func testChangingSourcesDuringPreparationRejectsThePreparedFile() async throws {
+        try await withWorkspace { base, store, layout, dispatcher in
+            let session = try XCTUnwrap(dispatcher.beginCollection())
+            session.source = .file
+            await session.loadFile(base, store: store, layout: layout) { _ in
+                .file(data: Data([1]), filename: "confirmed.bin", mimeType: "application/octet-stream", notes: nil)
+            }
+            let pending = try store.bridge.outboxPendingCount()
+            await assertSaveRejected {
+                _ = try await dispatcher.saveCollection(session) { bridge, payload, title in
+                    let prepared = try await WorkspaceCommandDispatcher.prepareCollection(
+                        bridge: bridge, payload: payload, title: title
+                    )
+                    session.source = .link
+                    session.link = "https://example.org"
+                    return prepared
+                }
+            }
+            XCTAssertTrue(store.items.isEmpty)
+            XCTAssertEqual(try store.bridge.outboxPendingCount(), pending)
+            XCTAssertTrue(try ShareIngestionCoordinator.pendingStagedBlobs(containerBaseURL: base).isEmpty)
+            XCTAssertFalse(session.isSaved)
         }
     }
 

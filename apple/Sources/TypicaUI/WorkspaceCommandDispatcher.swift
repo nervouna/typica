@@ -416,7 +416,8 @@ public struct WorkspaceCommandDispatcher {
                 bridge: bridge,
                 containerBaseURL: bridge.blobsDirectoryURL.deletingLastPathComponent()
             )
-            return (ingestion, try ingestion.prepareIngestion(payload, titleOverride: title))
+            let prepared = try ingestion.prepareIngestion(payload, titleOverride: title, preserveInlineUTF8BOM: true)
+            return (ingestion, prepared)
         }
         return try await withTaskCancellationHandler {
             try await task.value
@@ -431,23 +432,23 @@ public struct WorkspaceCommandDispatcher {
             = WorkspaceCommandDispatcher.prepareCollection
     ) async throws -> (item: WorkspaceItemDetail, opened: Bool, uploadStagingError: String?) {
         guard session.isCurrent(store: store, layout: layout), !session.isSaved, !session.isSaving else {
-            throw WorkspaceError.invalidInput("This collection sheet cannot save another item.")
+            throw WorkspaceError.invalidInput(macCollectionText("This collection sheet cannot save another item."))
         }
         let destination = session.destination
+        let sourceRevision = session.sourceRevision
         try validateCollectionDestination(destination)
 
         let payload = try session.payloadForSave()
-        let tags = session.tags.split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        let tags = session.tagNames
 
         session.isSaving = true
         defer { session.isSaving = false }
         let prepared = try await prepare(store.bridge, payload, session.title)
 
         try Task.checkCancellation()
-        guard session.isCurrent(store: store, layout: layout), session.destination == destination else {
-            throw WorkspaceError.invalidInput("The collection sheet or folder changed before saving.")
+        guard session.isCurrent(store: store, layout: layout), session.destination == destination,
+              session.sourceRevision == sourceRevision else {
+            throw WorkspaceError.invalidInput(macCollectionText("The collection sheet or folder changed before saving."))
         }
         try validateCollectionDestination(destination)
         let folderId = session.folderId
@@ -484,7 +485,7 @@ public struct WorkspaceCommandDispatcher {
 
     private func validateCollectionDestination(_ destination: MacCollectionSession.Destination) throws {
         guard destination != .unspecified else {
-            throw WorkspaceError.invalidInput("Choose a destination outside the Privacy Vault.")
+            throw WorkspaceError.invalidInput(macCollectionText("Choose a destination outside the Privacy Vault."))
         }
         guard case .folder(let folderId) = destination else { return }
         let folders = Dictionary(uniqueKeysWithValues: try store.bridge.listFolders().map { ($0.id, $0) })
@@ -492,7 +493,7 @@ public struct WorkspaceCommandDispatcher {
         var visited: Set<String> = []
         while let id = ancestorId {
             guard visited.insert(id).inserted, let folder = folders[id], !folder.isVault else {
-                throw WorkspaceError.invalidInput("Choose an available folder outside the Privacy Vault.")
+                throw WorkspaceError.invalidInput(macCollectionText("Choose an available folder outside the Privacy Vault."))
             }
             ancestorId = folder.parentId
         }
