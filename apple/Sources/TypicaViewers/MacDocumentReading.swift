@@ -14,8 +14,7 @@ struct DocumentPreviewTarget: Equatable {
     let encryptionMode: EncryptionMode
     let isLocked: Bool
 
-    var allowsPreview: Bool { !isLocked }
-    var allowsThumbnail: Bool { allowsPreview && encryptionMode == .none }
+    var allowsPreview: Bool { !isLocked && encryptionMode == .none }
 
     init(_ item: WorkspaceItem) {
         id = item.id

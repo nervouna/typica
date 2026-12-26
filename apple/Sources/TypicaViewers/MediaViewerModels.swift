@@ -2,6 +2,10 @@ import Foundation
 import Observation
 import TypicaCore
 
+#if os(macOS)
+import PDFKit
+#endif
+
 @MainActor
 public final class ViewerDraftSyncCoordinator {
     private var pendingModelDraft: String?
@@ -465,6 +469,14 @@ public final class MediaPlayerViewModel {
             isFetchingMediaBlob = false
         }
 
+        #if os(macOS)
+        if target.isLocked {
+            transcriptText = ""
+            notesText = ""
+            return
+        }
+        #endif
+
         let raw = contentOverride ?? item.contentInline ?? ""
         if let dict = SidecarPayloadCodec.decodeObject(from: raw) {
             transcriptText = (dict["transcript"] as? String) ?? ""
@@ -831,6 +843,19 @@ public final class FileViewerViewModel {
     public private(set) var textPreview: String?
     public private(set) var fileData: Data?
     public private(set) var localFileURL: URL?
+    #if os(macOS)
+    private(set) var pdfDocument: PDFDocument?
+    private var previewTarget: DocumentPreviewTarget?
+    @ObservationIgnored private var parsedPDFData: Data?
+
+    var hasInvalidPDF: Bool {
+        previewKind == .pdf && fileData != nil && pdfDocument == nil
+    }
+
+    var canDownloadBlob: Bool {
+        previewTarget?.allowsPreview == true && previewTarget?.blob?.isEmpty == false && fileData == nil
+    }
+    #endif
 
     private var extraFields: [String: Any] = [:]
 
@@ -848,10 +873,21 @@ public final class FileViewerViewModel {
         csvData = nil
         textPreview = nil
         localFileURL = nil
-        fileData = cachedBlobData
 
-        let raw = contentOverride ?? item.contentInline ?? ""
-        if let dict = SidecarPayloadCodec.decodeObject(from: raw) {
+        let content = contentOverride ?? item.contentInline ?? ""
+        #if os(macOS)
+        let target = DocumentPreviewTarget(item)
+        previewTarget = target
+        let raw = target.isLocked ? "" : content
+        let allowsPreview = target.allowsPreview
+        let allowsInlinePreview = target.blob?.isEmpty != false
+        #else
+        let raw = content
+        let allowsPreview = true
+        let allowsInlinePreview = true
+        #endif
+        let sidecar = SidecarPayloadCodec.decodeObject(from: raw)
+        if let dict = sidecar {
             filename = (dict["filename"] as? String) ?? item.title
             notesText = (dict["notes"] as? String) ?? ""
             let known: Set<String> = ["filename", "notes"]
@@ -863,7 +899,13 @@ public final class FileViewerViewModel {
             notesText = raw
         }
 
-        let effectiveData: Data? = cachedBlobData ?? (raw.isEmpty || SidecarPayloadCodec.decodeObject(from: raw) != nil ? nil : raw.data(using: .utf8))
+        let effectiveData: Data?
+        if allowsPreview {
+            let hasInlinePreview = allowsInlinePreview && !raw.isEmpty && sidecar == nil
+            effectiveData = cachedBlobData ?? (hasInlinePreview ? Data(raw.utf8) : nil)
+        } else {
+            effectiveData = nil
+        }
         byteSize = effectiveData?.count ?? 0
         fileData = effectiveData
 
@@ -896,7 +938,23 @@ public final class FileViewerViewModel {
         } else {
             previewKind = .binary
         }
+
+        #if os(macOS)
+        preparePDF(from: previewKind == .pdf ? effectiveData : nil)
+        #endif
     }
+
+    #if os(macOS)
+    private func preparePDF(from data: Data?) {
+        guard parsedPDFData != data else { return }
+        parsedPDFData = data
+        if let data, let document = PDFDocument(data: data), document.pageCount > 0 || document.isLocked {
+            pdfDocument = document
+        } else {
+            pdfDocument = nil
+        }
+    }
+    #endif
 
     public func serializedContentInline() -> String {
         var payload = extraFields

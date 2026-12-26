@@ -177,11 +177,8 @@ struct MacAVMediaPlayer: View {
                         .frame(maxHeight: 220)
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
-                Label(
-                    documentText(isAudio ? "Audio unavailable" : "Video unavailable"),
-                    systemImage: isAudio ? "waveform" : "play.rectangle"
-                )
-                .font(.headline)
+                unavailableMediaLabel
+                    .font(.headline)
                 if draft.target?.allowsPreview == true, item.blobSha256 != nil, bridge != nil, !model.isUsingLocalCache {
                     Button(documentText("Download media"), systemImage: "arrow.down.circle") {
                         guard draft.token == token else { return }
@@ -205,6 +202,18 @@ struct MacAVMediaPlayer: View {
         .defaultScrollAnchor(.center)
         .scrollBounceBehavior(.basedOnSize)
         .background(Color(viewerHex: theme.tokens.bgSecondary), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    @ViewBuilder
+    private var unavailableMediaLabel: some View {
+        if draft.target?.allowsPreview == false {
+            Label(documentText("Protected attachment"), systemImage: "lock")
+        } else {
+            Label(
+                documentText(isAudio ? "Audio unavailable" : "Video unavailable"),
+                systemImage: isAudio ? "waveform" : "play.rectangle"
+            )
+        }
     }
 
     private var hasPoster: Bool {
@@ -394,16 +403,17 @@ struct MacAVMediaPlayer: View {
     }
 
     private func synchronizeMedia() {
-        guard isVisible, !draft.matches(item: item, source: sourceText) else { return }
         let target = DocumentPreviewTarget(item)
+        let source = target.isLocked ? "" : sourceText
+        guard isVisible, !draft.matches(item: item, source: source) else { return }
         let selectionChanged = draft.target != target
         let previousURL = model.playbackURL
         if selectionChanged {
             playback.detach()
             download = nil
         }
-        draft.load(item: item, source: sourceText)
-        model.load(item: item, bridge: bridge, contentOverride: sourceText)
+        draft.load(item: item, source: source)
+        model.load(item: item, bridge: bridge, contentOverride: source)
         if selectionChanged || model.playbackURL != previousURL || playback.player == nil {
             scrubbingTime = nil
             playback.replace(with: model.playbackURL)

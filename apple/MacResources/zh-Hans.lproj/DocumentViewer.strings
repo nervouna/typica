@@ -6,6 +6,8 @@
 "Show notes" = "显示笔记";
 "Hide notes" = "隐藏笔记";
 "Preview unavailable" = "无法预览文件";
+"Protected attachment" = "无法预览受保护的附件";
+"This PDF is damaged or incomplete" = "此 PDF 已损坏或不完整";
 "Download file" = "下载文件";
 "Download media" = "下载媒体";
 "Download failed" = "下载失败";

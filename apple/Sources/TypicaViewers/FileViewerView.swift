@@ -182,13 +182,14 @@ public struct FileViewerView: View {
     }
 
     private func synchronizeFile() {
-        guard isVisible, !draft.matches(item: item, source: sourceText) else { return }
         let target = DocumentPreviewTarget(item)
+        let source = target.isLocked ? "" : sourceText
+        guard isVisible, !draft.matches(item: item, source: source) else { return }
         if draft.target != target {
             useQuickLook = false
             thumbnail = nil
         }
-        draft.load(item: item, source: sourceText)
+        draft.load(item: item, source: source)
         download = nil
         downloadFailed = false
         let data: Data?
@@ -197,11 +198,11 @@ public struct FileViewerView: View {
         } else {
             data = nil
         }
-        viewModel.load(item: item, cachedBlobData: data, contentOverride: sourceText)
+        viewModel.load(item: item, cachedBlobData: data, contentOverride: source)
     }
 
     private func loadThumbnail(token: UUID) async {
-        guard draft.token == token, draft.target?.allowsThumbnail == true, viewModel.fileData == nil,
+        guard draft.token == token, draft.target?.allowsPreview == true, viewModel.fileData == nil,
               let sha = item.blobSha256, let bridge, !Task.isCancelled else { return }
         let result = try? await bridge.loadBlobThumbnailAsync(sha256: sha)
         guard draft.token == token, !Task.isCancelled, viewModel.fileData == nil else { return }
@@ -209,7 +210,7 @@ public struct FileViewerView: View {
     }
 
     private func downloadFile(token: UUID) async {
-        guard draft.token == token, draft.target?.allowsPreview == true,
+        guard draft.token == token, viewModel.canDownloadBlob,
               let sha = item.blobSha256, let bridge, !Task.isCancelled else { return }
         let data = try? await bridge.fetchBlobAsync(sha256: sha)
         guard draft.token == token, !Task.isCancelled, let source = draft.source else { return }
@@ -257,6 +258,15 @@ public struct FileViewerView: View {
         } else {
             switch viewModel.previewKind {
             case .pdf:
+                #if os(macOS)
+                if let document = viewModel.pdfDocument {
+                    PdfDocumentRepresentable(document: document)
+                        .id(item.id)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    missingBlobView
+                }
+                #else
                 if let data = viewModel.fileData {
                     PdfDocumentRepresentable(data: data)
                         .id(item.id)
@@ -264,6 +274,7 @@ public struct FileViewerView: View {
                 } else {
                     missingBlobView
                 }
+                #endif
             case .csv:
                 if let csv = viewModel.csvData {
                     csvTableView(csv)
@@ -362,18 +373,20 @@ public struct FileViewerView: View {
     private var missingBlobView: some View {
         #if os(macOS)
         let token = draft.token
+        let isProtected = draft.target?.allowsPreview == false
         return ScrollView {
             VStack(spacing: 10) {
-                if let thumbnail, let image = PlatformImageDecoder.image(from: thumbnail) {
+                if !isProtected, viewModel.fileData == nil, let thumbnail, let image = PlatformImageDecoder.image(from: thumbnail) {
                     image
                         .resizable()
                         .scaledToFit()
                         .frame(maxHeight: 180)
                         .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
-                Label(documentText("Preview unavailable"), systemImage: "doc.questionmark")
+                Label(documentText(missingPreviewTitle), systemImage: isProtected ? "lock" : "doc.questionmark")
                     .font(.headline)
-                if draft.target?.allowsPreview == true, item.blobSha256 != nil, bridge != nil {
+                    .multilineTextAlignment(.center)
+                if viewModel.canDownloadBlob, bridge != nil {
                     Button(documentText("Download file"), systemImage: "arrow.down.circle") {
                         guard let token, token == draft.token else { return }
                         downloadFailed = false
@@ -405,7 +418,17 @@ public struct FileViewerView: View {
         #endif
     }
 
-    #if !os(macOS)
+    #if os(macOS)
+    private var missingPreviewTitle: String {
+        if draft.target?.allowsPreview == false {
+            return "Protected attachment"
+        }
+        if viewModel.hasInvalidPDF {
+            return "This PDF is damaged or incomplete"
+        }
+        return "Preview unavailable"
+    }
+    #else
     private func loadItem() {
         draftSyncCoordinator.reset()
         let cachedData: Data?
@@ -444,21 +467,19 @@ final class PdfDocumentCoordinator {
 import AppKit
 
 private struct PdfDocumentRepresentable: NSViewRepresentable {
-    let data: Data
-
-    func makeCoordinator() -> PdfDocumentCoordinator {
-        PdfDocumentCoordinator()
-    }
+    let document: PDFDocument
 
     func makeNSView(context: Context) -> PDFView {
         let view = PDFView()
         view.autoScales = true
-        context.coordinator.updateDocument(in: view, data: data)
+        view.document = document
         return view
     }
 
     func updateNSView(_ nsView: PDFView, context: Context) {
-        context.coordinator.updateDocument(in: nsView, data: data)
+        if nsView.document !== document {
+            nsView.document = document
+        }
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: PDFView, context: Context) -> CGSize? {
