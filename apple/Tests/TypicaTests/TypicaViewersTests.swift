@@ -410,6 +410,332 @@ final class TypicaViewersTests: XCTestCase {
         XCTAssertFalse(coordinator.shouldReload(for: data2))
     }
 
+    #if os(macOS)
+    func testDocumentReadingFramesGiveThePreviewSpaceAtWideAndCompactSizes() {
+        let wide = DocumentReadingFrames(size: CGSize(width: 840, height: 650))
+        XCTAssertGreaterThan(wide.preview.width, 540)
+        XCTAssertEqual(wide.preview.height, 650)
+        XCTAssertEqual(wide.inspector.maxX, 840)
+        XCTAssertEqual(wide.preview.minY, wide.inspector.minY)
+        XCTAssertGreaterThan(wide.inspector.minX, wide.preview.maxX)
+
+        let compact = DocumentReadingFrames(size: CGSize(width: 360, height: 400))
+        XCTAssertEqual(compact.preview.width, 360)
+        XCTAssertGreaterThan(compact.preview.height, 240)
+        XCTAssertEqual(compact.inspector.width, 360)
+        XCTAssertEqual(compact.inspector.maxY, 400)
+        XCTAssertGreaterThan(compact.inspector.minY, compact.preview.maxY)
+
+        let short = DocumentReadingFrames(size: CGSize(width: 360, height: 130))
+        XCTAssertGreaterThan(short.preview.height, 0)
+        XCTAssertGreaterThan(short.inspector.height, 0)
+    }
+
+    func testCachedPdfAndMissingAttachmentKeepDraftsAndFileMetadataIndependent() throws {
+        let document = PDFDocument()
+        document.insert(PDFPage(), at: 0)
+        document.insert(PDFPage(), at: 1)
+        let bytes = try XCTUnwrap(document.dataRepresentation())
+        let sha = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let blobDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: blobDirectory) }
+        let bridge = try TypicaWorkspaceBridge(inMemoryBlobsDirectoryURL: blobDirectory)
+        try bridge.putCachedBlob(expectedSha256: sha, bytes: bytes, pinned: false)
+
+        let first = WorkspaceItem(
+            id: UUID().uuidString,
+            kind: .file,
+            mimeType: "application/pdf",
+            title: "Reader.pdf",
+            contentInline: #"{"filename":"Reader.pdf","notes":"旧 notes","metadata":{"pages":2}}"#,
+            blobSha256: sha
+        )
+        let second = WorkspaceItem(
+            id: UUID().uuidString,
+            kind: .file,
+            mimeType: "application/octet-stream",
+            title: "Missing",
+            contentInline: #"{"notes":"第二份 notes"}"#
+        )
+        let draft = DocumentDraftSession()
+        let file = FileViewerViewModel()
+        let firstSource = try XCTUnwrap(first.contentInline)
+        draft.load(item: first, source: firstSource)
+        let firstSession = try XCTUnwrap(draft.token)
+        file.load(item: first, cachedBlobData: try bridge.getCachedBlob(sha256: sha), contentOverride: firstSource)
+        let fileURL = try XCTUnwrap(file.localFileURL)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let pdf = PDFView()
+        let coordinator = PdfDocumentCoordinator()
+        coordinator.updateDocument(in: pdf, data: try XCTUnwrap(file.fileData))
+        XCTAssertEqual(pdf.document?.pageCount, 2)
+        XCTAssertEqual(file.filename, "Reader.pdf")
+        XCTAssertEqual(file.byteSize, bytes.count)
+        XCTAssertEqual(draft.source, firstSource)
+
+        let edited = try XCTUnwrap(draft.edit(token: firstSession, source: firstSource) {
+            file.notesText = "修改 Reader 📝"
+            return file.serializedContentInline()
+        })
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(edited.utf8)) as? [String: Any])
+        XCTAssertEqual(payload["notes"] as? String, "修改 Reader 📝")
+        XCTAssertEqual((payload["metadata"] as? [String: Int])?["pages"], 2)
+        XCTAssertEqual(payload["filename"] as? String, "Reader.pdf")
+
+        let secondSource = try XCTUnwrap(second.contentInline)
+        draft.load(item: second, source: secondSource)
+        file.load(item: second, cachedBlobData: nil, contentOverride: secondSource)
+        coordinator.updateDocument(in: pdf, data: file.fileData)
+        XCTAssertNil(pdf.document)
+        XCTAssertNil(file.localFileURL)
+        XCTAssertNil(file.textPreview)
+        XCTAssertNil(file.csvData)
+        XCTAssertEqual(file.notesText, "第二份 notes")
+        XCTAssertNil(draft.edit(token: firstSession, source: secondSource) {
+            XCTFail("A stale editor cannot update a new attachment")
+            return edited
+        })
+        XCTAssertEqual(draft.source, secondSource)
+        draft.load(item: first, source: firstSource)
+        XCTAssertNil(draft.edit(token: firstSession, source: firstSource) {
+            XCTFail("Reopening an attachment cannot reactivate the old editor")
+            return edited
+        })
+    }
+
+    func testCorruptPDFHasAnUnavailableStateAndNoDownloadAction() throws {
+        let item = WorkspaceItem(
+            id: UUID().uuidString,
+            kind: .file,
+            mimeType: "application/pdf",
+            title: "Reader.pdf",
+            contentInline: #"{"filename":"Reader.pdf","notes":"保留 notes"}"#,
+            blobSha256: "pdf"
+        )
+        let file = FileViewerViewModel()
+        file.load(item: item, cachedBlobData: nil)
+        XCTAssertTrue(file.canDownloadBlob)
+        XCTAssertFalse(file.hasInvalidPDF)
+
+        file.load(item: item, cachedBlobData: nil, contentOverride: "旧版 plain notes")
+        XCTAssertEqual(file.notesText, "旧版 plain notes")
+        XCTAssertNil(file.localFileURL)
+        XCTAssertTrue(file.canDownloadBlob)
+
+        let truncated = Data("%PDF-1.4".utf8)
+        file.load(item: item, cachedBlobData: truncated)
+        let temporaryURL = try XCTUnwrap(file.localFileURL)
+        defer { try? FileManager.default.removeItem(at: temporaryURL) }
+        XCTAssertTrue(file.hasInvalidPDF)
+        XCTAssertNil(file.pdfDocument)
+        XCTAssertFalse(file.canDownloadBlob)
+        XCTAssertEqual(file.notesText, "保留 notes")
+
+        let valid = PDFDocument()
+        valid.insert(PDFPage(), at: 0)
+        let bytes = try XCTUnwrap(valid.dataRepresentation())
+        file.load(item: item, cachedBlobData: bytes)
+        let prepared = try XCTUnwrap(file.pdfDocument)
+        XCTAssertEqual(prepared.pageCount, 1)
+        XCTAssertFalse(file.hasInvalidPDF)
+
+        file.load(item: item, cachedBlobData: bytes, contentOverride: #"{"notes":"更新 notes"}"#)
+        XCTAssertTrue(file.pdfDocument === prepared)
+        XCTAssertEqual(file.notesText, "更新 notes")
+
+        valid.insert(PDFPage(), at: 1)
+        file.load(item: item, cachedBlobData: try XCTUnwrap(valid.dataRepresentation()))
+        XCTAssertFalse(file.pdfDocument === prepared)
+        XCTAssertEqual(file.pdfDocument?.pageCount, 2)
+    }
+
+    func testProtectedFileDoesNotPreviewNotesOrCacheBytes() {
+        let id = UUID().uuidString
+        let file = FileViewerViewModel()
+        let attachment = WorkspaceItem(
+            id: id,
+            kind: .file,
+            mimeType: "application/pdf",
+            title: "Vault.pdf",
+            contentInline: "私人 vault notes",
+            blobSha256: "encrypted",
+            encryptionMode: .e2eeV1
+        )
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("typica-blob-preview")
+            .appendingPathComponent(id + ".pdf")
+        defer { try? FileManager.default.removeItem(at: temp) }
+
+        for cache in [nil, Data("opaque cache".utf8)] {
+            file.load(item: attachment, cachedBlobData: cache)
+            XCTAssertEqual(file.notesText, "私人 vault notes")
+            XCTAssertNil(file.fileData)
+            XCTAssertNil(file.localFileURL)
+            XCTAssertNil(file.pdfDocument)
+            XCTAssertFalse(file.hasInvalidPDF)
+            XCTAssertFalse(file.canDownloadBlob)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: temp.path))
+        }
+
+        let locked = WorkspaceItem(
+            id: id,
+            kind: .file,
+            mimeType: "application/pdf",
+            title: "Vault.pdf",
+            contentInline: attachment.contentInline,
+            blobSha256: attachment.blobSha256,
+            encryptionMode: .e2eeV1,
+            decryptionLocked: true
+        )
+        file.load(item: locked, cachedBlobData: nil)
+        XCTAssertTrue(file.notesText.isEmpty)
+        XCTAssertNil(file.fileData)
+        XCTAssertNil(file.localFileURL)
+        XCTAssertFalse(file.canDownloadBlob)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: temp.path))
+    }
+
+    func testProtectedMediaKeepsUnlockedSidecarWithoutLoadingAssets() async throws {
+        let bytes = Data("opaque media".utf8)
+        let sha = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let blobDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: blobDirectory) }
+        let bridge = try TypicaWorkspaceBridge(inMemoryBlobsDirectoryURL: blobDirectory)
+        try bridge.putCachedBlob(expectedSha256: sha, bytes: bytes, pinned: false)
+
+        let id = UUID().uuidString
+        let item = WorkspaceItem(
+            id: id,
+            kind: .audio,
+            mimeType: "audio/mpeg",
+            title: "Vault audio",
+            contentInline: "{\"url\":\"https://example.invalid/vault.mp3\",\"notes\":\"保密 notes\",\"transcript\":\"[00:07] 私人 chapter\"}",
+            blobSha256: sha,
+            encryptionMode: .e2eeV1
+        )
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("typica-blob-preview")
+            .appendingPathComponent(id + ".mp3")
+        defer { try? FileManager.default.removeItem(at: temp) }
+
+        let media = MediaPlayerViewModel(kind: .audio)
+        media.load(item: item, bridge: bridge)
+        await media.fetchMediaBlob(item: item) {
+            XCTFail("A protected media item cannot start a download")
+            return Data()
+        }
+        XCTAssertNil(media.playbackURL)
+        XCTAssertNil(media.posterImageData)
+        XCTAssertFalse(media.isUsingLocalCache)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: temp.path))
+        XCTAssertEqual(media.notesText, "保密 notes")
+        XCTAssertEqual(media.segments.first?.text, "私人 chapter")
+        XCTAssertEqual(media.sourceURL?.absoluteString, "https://example.invalid/vault.mp3")
+
+        let locked = WorkspaceItem(
+            id: id,
+            kind: .audio,
+            mimeType: "audio/mpeg",
+            title: item.title,
+            contentInline: item.contentInline,
+            blobSha256: sha,
+            encryptionMode: .e2eeV1,
+            decryptionLocked: true
+        )
+        media.load(item: locked, bridge: bridge)
+        XCTAssertNil(media.sourceURL)
+        XCTAssertNil(media.playbackURL)
+        XCTAssertTrue(media.notesText.isEmpty)
+        XCTAssertTrue(media.transcriptText.isEmpty)
+        XCTAssertTrue(media.segments.isEmpty)
+    }
+
+    func testMediaSelectionRejectsStaleFetchesAndResetsTransientState() async throws {
+        let first = WorkspaceItem(
+            id: "old-media",
+            kind: .audio,
+            mimeType: "audio/mpeg",
+            title: "First",
+            contentInline: "{\"stream_url\":\"https://example.invalid/old.mp3\",\"notes\":\"旧 note\",\"transcript\":\"[00:07] Chapter\"}",
+            blobSha256: "old"
+        )
+        let second = WorkspaceItem(
+            id: "new-media",
+            kind: .audio,
+            mimeType: "audio/mpeg",
+            title: "Second",
+            contentInline: #"{"notes":"新 note","duration":9}"#
+        )
+        let model = MediaPlayerViewModel(kind: .audio)
+        model.load(item: first, bridge: nil)
+        model.seek(toSeconds: 7)
+        model.isPlaying = true
+        model.playbackRate = 2
+        await model.fetchMediaBlob(item: first) {
+            model.load(item: second, bridge: nil)
+            return Data("stale audio".utf8)
+        }
+        await model.fetchMediaBlob(item: first) {
+            XCTFail("A stale download action cannot start a transfer")
+            return Data()
+        }
+
+        XCTAssertNil(model.sourceURL)
+        XCTAssertNil(model.playbackURL)
+        XCTAssertFalse(model.isUsingLocalCache)
+        XCTAssertFalse(model.isFetchingMediaBlob)
+        XCTAssertEqual(model.currentTimeSeconds, 0)
+        XCTAssertEqual(model.durationSeconds, 9)
+        XCTAssertFalse(model.isPlaying)
+        XCTAssertEqual(model.playbackRate, 1)
+        XCTAssertEqual(model.notesText, "新 note")
+        XCTAssertEqual(model.transcriptText, "")
+        XCTAssertTrue(model.segments.isEmpty)
+
+        model.load(item: first, bridge: nil)
+        await model.fetchMediaBlob(item: first) {
+            model.invalidateMediaSelection()
+            model.load(item: first, bridge: nil)
+            return Data("earlier playback".utf8)
+        }
+        XCTAssertFalse(model.isUsingLocalCache)
+        XCTAssertEqual(model.playbackURL, model.sourceURL)
+        XCTAssertEqual(model.segments.first?.timestampSeconds, 7)
+    }
+
+    func testMediaPlaybackDetachesAndRejectsOldObserverUpdates() throws {
+        let playback = MacMediaPlayback()
+        let first = try XCTUnwrap(URL(string: "file:///typica-tests/audio.m4a"))
+        let second = try XCTUnwrap(URL(string: "file:///typica-tests/video.mp4"))
+        playback.replace(with: first)
+        let previous = try XCTUnwrap(playback.player)
+        XCTAssertEqual(previous.rate, 0)
+        playback.updateTime(3, from: previous)
+        XCTAssertEqual(playback.currentTime, 3)
+
+        playback.replace(with: second)
+        let current = try XCTUnwrap(playback.player)
+        XCTAssertNil(previous.currentItem)
+        XCTAssertEqual(previous.rate, 0)
+        XCTAssertEqual(current.rate, 0)
+        playback.updateTime(55, from: previous)
+        playback.seek(to: 17, in: previous)
+        playback.togglePlayback(previous)
+        XCTAssertEqual(playback.currentTime, 0)
+        XCTAssertEqual(previous.rate, 0)
+        XCTAssertEqual(current.rate, 0)
+
+        playback.detach()
+        XCTAssertNil(current.currentItem)
+        XCTAssertEqual(current.rate, 0)
+        playback.updateTime(55, from: current)
+        XCTAssertEqual(playback.currentTime, 0)
+        XCTAssertNil(playback.player)
+    }
+    #endif
+
     func testExternalSourceTextReloadAndLoopPreventionForMediaAndFileViewers() throws {
         let blobsURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("typica-external-draft-\(UUID().uuidString)", isDirectory: true)
